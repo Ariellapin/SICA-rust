@@ -553,20 +553,19 @@ impl ToolSubAgent {
         // row shows this; `summary` is what went into the context.
         let output = ui_output(&outcome.summary);
 
+        // `read-file` is never summarised. The model reads a file to have
+        // its text; handed ten lines about an 8 KB instructions file it
+        // asked again, then for line ranges, then through `Get-Content` —
+        // six of a turn's twelve hops, in `sessions/123` and again in
+        // `sessions/124` — and never saw the file. The skill bounds its own
+        // output (one 48 KB page, or a map of a longer file).
         const SUMMARIZE_THRESHOLD: usize = 2000;
         if outcome.ok
             && !self.cancelled()
             && !expectation.trim().is_empty()
             && outcome.summary.len() > SUMMARIZE_THRESHOLD
+            && skill.name() != crate::builtins::READ_FILE_NAME
         {
-            // A capped `read-file` ends by naming the call that reads on;
-            // like the spill path below, that must outlive the paraphrase.
-            let read_on = outcome
-                .summary
-                .lines()
-                .rev()
-                .find(|l| l.starts_with(crate::builtins::READ_FILE_CAP_MARK))
-                .map(str::to_string);
             if let Some(client) = &self.summarizer {
                 let focused = match &self.cancel {
                     Some(token) => tokio::select! {
@@ -588,13 +587,17 @@ impl ToolSubAgent {
                         // The summariser is free to drop the omission marker;
                         // the path must survive so the model can still reach
                         // the raw output.
-                        if let Some(path) = &spilled {
-                            focused.push('\n');
-                            focused.push_str(&crate::spill::pointer(path));
-                        }
-                        if let Some(line) = read_on.filter(|l| !focused.contains(l.as_str())) {
-                            focused.push('\n');
-                            focused.push_str(&line);
+                        focused.push('\n');
+                        match &spilled {
+                            Some(path) => focused.push_str(&crate::spill::pointer(path)),
+                            // A paraphrase that does not say it is one reads
+                            // as the tool's own output, and the text it was
+                            // made from was gone: keep that text, and say
+                            // where.
+                            None => {
+                                let kept = self.keep_raw(skill.name(), id, &outcome.summary);
+                                focused.push_str(&summary_note(outcome.summary.len(), kept.as_deref()));
+                            }
                         }
                         outcome.summary = focused;
                     }
@@ -821,6 +824,14 @@ impl ToolSubAgent {
 
     /// Spill an oversized successful outcome to disk and replace its summary
     /// with the digest. Returns the file path when it happened. `read-file`
+    /// The raw text of an output about to be replaced by its summary, saved
+    /// beside the spilled ones. `None` outside a session, or when the write
+    /// fails — the summary then says only that it is one.
+    fn keep_raw(&self, skill_name: &str, id: u64, raw: &str) -> Option<std::path::PathBuf> {
+        let label = self.spill_label.as_deref()?;
+        crate::spill::write(&sica_core::paths::spill_dir(), label, skill_name, id, raw).ok()
+    }
+
     /// is exempt so the model's follow-up read of a spill file cannot spill
     /// again. A write failure keeps the raw summary — spilling is an
     /// optimisation, never a reason to fail a call that succeeded.
@@ -881,6 +892,22 @@ fn short(s: &str) -> String {
     let mut out: String = one_line.chars().take(CAP).collect();
     out.push('…');
     out
+}
+
+/// The line that closes a summarised result: that it is a summary, of how
+/// much, and where the text it was made from is.
+fn summary_note(raw_len: usize, kept: Option<&std::path::Path>) -> String {
+    match kept {
+        Some(path) => format!(
+            "[this is a summary of {raw_len} bytes of output, written for your expectation; \
+             the exact output is saved to {} — read-file it when you need the text itself]",
+            path.display()
+        ),
+        None => format!(
+            "[this is a summary of {raw_len} bytes of output, written for your expectation, \
+             not the exact output]"
+        ),
+    }
 }
 
 /// Most raw output one summariser request carries, in bytes (~8 K tokens).

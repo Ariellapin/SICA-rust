@@ -301,6 +301,8 @@ mod tests {
                 "run-pwsh",
                 "exit=1\n--- stdout ---\n\n--- stderr ---\nInvalidVariableReferenceWithDrive\n--- hint ---\nwrite `${name}:`",
             ),
+            // f7ec053282d8: a timeout that names the ways out.
+            ("run-pwsh", "timeout after 30s\n--- hint ---\nthe command was stopped"),
         ] {
             let m = format!("agents::tool::{skill}");
             assert!(is_caller_error(&t(&m, msg, tb)), "{skill}: {msg}");

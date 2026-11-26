@@ -56,8 +56,49 @@ pub fn pwsh_command(command: &str) -> (Command, &'static str) {
         "pwsh"
     };
     let mut c = Command::new(exe);
-    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]);
+    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+    match long_command_file(command) {
+        Some(path) => c.arg(run_file_line(&path)),
+        None => c.arg(command),
+    };
     (c, exe)
+}
+
+/// The longest PowerShell command passed on the command line, in UTF-16
+/// units. Windows refuses a command line over 32,767 of them ("The filename
+/// or extension is too long", os error 206 — ticket 087d70bf3606, a 46 KB
+/// here-list of lines to write), and the quoting `Command::arg` adds can
+/// double a command's length.
+const PWSH_INLINE_MAX: usize = 15_000;
+
+/// A command over [`PWSH_INLINE_MAX`], saved to a temp file for
+/// [`run_file_line`] to run; `None` for a shorter one, or when the file
+/// cannot be written (the command then goes inline and fails as before).
+fn long_command_file(command: &str) -> Option<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if command.encode_utf16().count() <= PWSH_INLINE_MAX {
+        return None;
+    }
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("sica-pwsh-{}-{n}.ps1", std::process::id()));
+    std::fs::write(&path, command).ok()?;
+    Some(path)
+}
+
+/// The PowerShell line that runs the command saved at `path`: read it (as
+/// UTF-8, `ReadAllText`'s default), delete the file, then run the text in
+/// the session's own scope — so the file is gone even when the call times
+/// out or runs as a background job nobody waits for.
+///
+/// One difference from an inline command: the exit code follows `exit` and
+/// uncaught errors only. PowerShell's "1 when the last statement failed"
+/// does not see through the script block; stderr still carries the error.
+fn run_file_line(path: &Path) -> String {
+    let quoted = path.display().to_string().replace('\'', "''");
+    format!(
+        "$__sica_p='{quoted}'; $__sica_s=[IO.File]::ReadAllText($__sica_p); \
+         [IO.File]::Delete($__sica_p); . ([scriptblock]::Create($__sica_s))"
+    )
 }
 
 /// `name` in a directory on `PATH`, as given (no `PATHEXT`).
@@ -169,10 +210,154 @@ fn has_doubled_quote(s: &str) -> bool {
     })
 }
 
+/// What a shell call that ran out of time reports: the `timeout after Ns`
+/// line, and a `--- hint ---` with the ways out. Ticket f7ec053282d8 was a
+/// recursive search of `C:\Users` that got the bare line — the tool
+/// catalogue does not mention `timeout_secs`, so the model had no way to
+/// know it could ask for longer.
+pub fn timeout_message(limit: std::time::Duration, max: std::time::Duration) -> String {
+    let longer = if limit < max {
+        format!(
+            "give it longer with a `'timeout_secs=N'` argument (up to {}), or ",
+            max.as_secs()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "timeout after {}s\n--- hint ---\nthe command was stopped and its output is lost. \
+         Narrow it (a smaller folder, fewer files), {longer}start it with a \
+         `'background=true'` argument and read what it prints with job-output.",
+        limit.as_secs()
+    )
+}
+
 /// One line telling the model how to recover from a failure whose cause is
 /// recognisable from the command and its stderr; `None` otherwise. Every
 /// pattern here was a real idealist ticket the model then spent a turn on.
-pub fn failure_hint(shell: Shell, command: &str, stderr: &str) -> Option<&'static str> {
+pub fn failure_hint(shell: Shell, command: &str, stderr: &str) -> Option<String> {
+    if let Some(known) = known_failure(shell, command, stderr) {
+        return Some(known.to_string());
+    }
+    // PowerShell reports a string with no end at "(:) []" — no line, no
+    // column. The command is right here, so say where the string opened.
+    (shell == Shell::PowerShell && stderr.contains("TerminatorExpectedAtEndOfString"))
+        .then(|| unclosed_quote_hint(command))
+}
+
+/// What to say about a PowerShell string that never ends (ticket
+/// ca17dda1e14c: a `'` typed where a `)` belonged, 190 characters into a
+/// one-liner, reported as a bare "The string is missing the terminator").
+fn unclosed_quote_hint(command: &str) -> String {
+    const VERBATIM: &str =
+        "The command reaches PowerShell exactly as written between the outer quotes.";
+    let Some((at, quote)) = unclosed_quote(command) else {
+        return format!(
+            "a quote inside the command has no partner — count the `'` and `\"` in it. {VERBATIM}"
+        );
+    };
+    let before: String = command[..at].chars().rev().take(28).collect::<Vec<_>>().into_iter().rev().collect();
+    let before = before.replace(['\r', '\n'], " ");
+    let place = match before.trim() {
+        "" => "at the very start of the command".to_string(),
+        b => format!("right after `{b}`"),
+    };
+    let curly = if quote.is_ascii() { "" } else { " (a curly quote, which PowerShell reads as a quote)" };
+    format!(
+        "the {quote} at character {}{curly} — {place} — opens a string that is never closed, so \
+         it swallows the rest of the command. Remove that quote or add its partner. {VERBATIM}",
+        command[..at].chars().count() + 1,
+    )
+}
+
+/// PowerShell reads the typographic quotes as quotes too.
+fn is_single_quote(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn is_double_quote(c: char) -> bool {
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
+}
+
+/// The byte offset and character of the quote that opens a string
+/// `command` never closes, by PowerShell's rules: `''` inside a
+/// single-quoted string and `""` or a backtick inside a double-quoted one
+/// do not end it, and a `$( … )` inside a double-quoted string is code
+/// again. `None` when every string closes.
+fn unclosed_quote(command: &str) -> Option<(usize, char)> {
+    let chars: Vec<(usize, char)> = command.char_indices().collect();
+    let mut i = 0;
+    scan_code(&chars, &mut i, false)
+}
+
+fn scan_code(c: &[(usize, char)], i: &mut usize, nested: bool) -> Option<(usize, char)> {
+    let mut depth = 0usize;
+    while *i < c.len() {
+        let (at, ch) = c[*i];
+        *i += 1;
+        match ch {
+            '`' => *i += 1,
+            '(' => depth += 1,
+            ')' if nested && depth == 0 => return None,
+            ')' => depth = depth.saturating_sub(1),
+            // A comment runs to the end of its line, quotes and all.
+            '#' if *i < 2 || c[*i - 2].1.is_whitespace() => {
+                while *i < c.len() && c[*i].1 != '\n' {
+                    *i += 1;
+                }
+            }
+            q if is_single_quote(q) => loop {
+                match c.get(*i).map(|x| x.1) {
+                    None => return Some((at, q)),
+                    Some(e) if is_single_quote(e) => {
+                        if c.get(*i + 1).is_some_and(|x| is_single_quote(x.1)) {
+                            *i += 2;
+                        } else {
+                            *i += 1;
+                            break;
+                        }
+                    }
+                    Some(_) => *i += 1,
+                }
+            },
+            q if is_double_quote(q) => {
+                if let Some(open) = scan_double(c, i, (at, q)) {
+                    return Some(open);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_double(c: &[(usize, char)], i: &mut usize, open: (usize, char)) -> Option<(usize, char)> {
+    loop {
+        let next = c.get(*i + 1).map(|x| x.1);
+        match c.get(*i).map(|x| x.1) {
+            None => return Some(open),
+            Some('`') => *i += 2,
+            Some(e) if is_double_quote(e) => {
+                if next.is_some_and(is_double_quote) {
+                    *i += 2;
+                } else {
+                    *i += 1;
+                    return None;
+                }
+            }
+            Some('$') if next == Some('(') => {
+                *i += 2;
+                if let Some(inner) = scan_code(c, i, true) {
+                    return Some(inner);
+                }
+            }
+            Some(_) => *i += 1,
+        }
+    }
+}
+
+/// The failures with a fixed answer.
+fn known_failure(shell: Shell, command: &str, stderr: &str) -> Option<&'static str> {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("collection was modified; enumeration operation may not execute") {
         return Some(
@@ -328,6 +513,99 @@ mod tests {
         // An empty string, and PowerShell's own escape, are not doubled quotes.
         assert_eq!(failure_hint(ps, "$_.Trim() -ne ''", "ParserError"), None);
         assert_eq!(failure_hint(ps, "Write-Output 'it''s'", "ParserError"), None);
+    }
+
+    /// ca17dda1e14c: the command as the model sent it — a `'` where the
+    /// `)` closing `(( … ).Sum` belonged.
+    #[test]
+    fn an_unclosed_string_is_located() {
+        let ps = Shell::PowerShell;
+        let err = "The string is missing the terminator: '.\r\n    + FullyQualifiedErrorId : TerminatorExpectedAtEndOfString";
+        let cmd = "$c = Get-Content \"main_prompts.txt\"; \"lines=$($c.Count)\"; \"random_count=\" + \
+                   (($c | Select-String -Pattern \"<random>\" -AllMatches | ForEach-Object { $_.Matches.Count } \
+                   | Measure-Object -Sum).Sum'; \"lines_with_random=\" + ($c | Select-String -Pattern \"<random>\").Count";
+        let at = cmd.find(".Sum'").unwrap() + 4;
+        assert_eq!(unclosed_quote(cmd), Some((at, '\'')));
+        let hint = failure_hint(ps, cmd, err).unwrap();
+        assert!(hint.contains(&format!("the ' at character {}", at + 1)), "{hint}");
+        assert!(hint.contains("Measure-Object -Sum).Sum`"), "{hint}");
+
+        // Balanced commands have nothing to point at.
+        for ok in [
+            "'it''s' + \"say \"\"hi\"\"\"",
+            "\"a $($t[\"k\"]) b\"; 'x'",
+            "\"tick `\" still open\" # it's a comment",
+            "Write-Output \"it's\"; Write-Output 'say \"hi\"'",
+        ] {
+            assert_eq!(unclosed_quote(ok), None, "{ok}");
+        }
+        // The first string left open is the one named, also inside `$( )`.
+        assert_eq!(unclosed_quote("\"n=$($a['k)\""), Some((8, '\'')));
+        assert_eq!(unclosed_quote("'a'; \"b"), Some((5, '"')));
+        assert_eq!(unclosed_quote("Write-Output \u{2018}hi"), Some((13, '\u{2018}')));
+        assert!(failure_hint(ps, "Write-Output \u{2018}hi", err).unwrap().contains("curly quote"));
+        // Under cmd.exe the same words mean nothing.
+        assert_eq!(failure_hint(Shell::Cmd, "echo 'x", err), None);
+        // A script's own unterminated string is the encoding hint's case.
+        assert!(failure_hint(ps, "& .\\x.ps1 'a", err).unwrap().contains("byte-order mark"));
+    }
+
+    /// f7ec053282d8: a timeout names the ways out, and only offers more
+    /// time when there is more to give.
+    #[test]
+    fn a_timeout_says_how_to_recover() {
+        use std::time::Duration;
+        let m = timeout_message(Duration::from_secs(30), Duration::from_secs(120));
+        assert!(m.starts_with("timeout after 30s\n--- hint ---\n"), "{m}");
+        assert!(m.contains("'timeout_secs=N'") && m.contains("up to 120"), "{m}");
+        assert!(m.contains("'background=true'"), "{m}");
+        let m = timeout_message(Duration::from_secs(120), Duration::from_secs(120));
+        assert!(!m.contains("timeout_secs") && m.contains("'background=true'"), "{m}");
+    }
+
+    #[test]
+    fn only_a_long_command_goes_through_a_file() {
+        assert_eq!(long_command_file("Get-ChildItem"), None);
+        assert_eq!(long_command_file(&"x".repeat(PWSH_INLINE_MAX)), None);
+        let long = format!("Write-Output '{}'", "é".repeat(PWSH_INLINE_MAX));
+        let path = long_command_file(&long).expect("a temp file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
+        std::fs::remove_file(&path).unwrap();
+        // A quote in the temp path cannot end the string it is named in.
+        assert!(run_file_line(Path::new("C:\\it's\\x.ps1")).contains("'C:\\it''s\\x.ps1'"));
+    }
+
+    /// 087d70bf3606: a 46 KB command could not be spawned at all (os error
+    /// 206). It now runs, as written, and leaves no file behind.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_runs_a_command_longer_than_a_command_line() {
+        let lines: Vec<String> =
+            (0..600).map(|i| format!("'line {i} — \"quoted\", peach fuzz, {}'", "x".repeat(60))).collect();
+        let command = format!("$lines = @(\n{}\n)\n$lines.Count; $lines[599]", lines.join(",\n"));
+        assert!(command.len() > 40_000);
+
+        let (mut cmd, _) = pwsh_command(&command);
+        let script = cmd
+            .as_std()
+            .get_args()
+            .last()
+            .and_then(|a| a.to_str())
+            .and_then(|a| a.split('\'').nth(1))
+            .map(PathBuf::from)
+            .expect("the temp script's path");
+        assert!(script.is_file());
+
+        let out = cmd.output().await.expect("spawn");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.starts_with("600"), "{stdout}");
+        assert!(stdout.contains("line 599") && stdout.contains("\"quoted\""), "{stdout}");
+        assert!(!script.exists(), "the script deletes its own file");
+
+        // `exit` still sets the exit code.
+        let (mut cmd, _) = pwsh_command(&format!("# {}\nexit 3", "x".repeat(PWSH_INLINE_MAX)));
+        assert_eq!(cmd.output().await.unwrap().status.code(), Some(3));
     }
 
     #[cfg(windows)]

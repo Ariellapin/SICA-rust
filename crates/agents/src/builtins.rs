@@ -49,8 +49,9 @@ pub const RUN_PWSH_DESCRIPTION: &str =
      30 s timeout in the foreground.";
 
 pub const READ_FILE_DESCRIPTION: &str =
-    "Read a UTF-8 file with line numbers. Positional args: <path>. \
-     Optional named args: start, end (1-based line range). \
+    "Read a UTF-8 file: its exact text, whole, with line numbers. \
+     Positional args: <path>. Optional named args: start, end (1-based line \
+     range), full. A file too long for one call returns a map of it first. \
      Relative paths resolve against the working directory; up to 1 MiB.";
 
 pub const WRITE_FILE_DESCRIPTION: &str =
@@ -188,10 +189,12 @@ Behaviour:
 
 pub const READ_FILE_SEED_MD: &str = r#"---
 name: read-file
-description: Read a UTF-8 file from disk with line numbers, optionally a line range.
+description: Read a UTF-8 file from disk, whole, with line numbers; optionally a line range.
 ---
-Read a file from disk. The output is line-numbered (`  <n>\t<line>`) so you
-can quote exact lines to `edit-file`.
+Read a file from disk. You get the file's **exact text**, never a summary of
+it, line-numbered (`  <n>\t<line>`) so you can quote exact lines to
+`edit-file`. One call returns the whole file whenever it fits — do not read
+a file in pieces to get its real text.
 
 Invocation (single line):
 
@@ -210,12 +213,18 @@ Behaviour:
 - Files larger than **1 MiB** are rejected.
 - Optional named args `start` / `end` (1-based, inclusive) select a line
   range, as `'start=N'` / `'end=M'` after the path.
-- One call returns at most **48 KB** of numbered lines. A longer read stops
-  at the last whole line that fits and ends with a
-  `[read-file: output capped …]` line naming the `start` / `end` to read on.
-
-- The raw contents are summarised by the sub-agent against the expectation
-  text after `>` before being returned to the main agent.
+- One call returns at most **48 KB** of numbered lines. A file that fits
+  comes back whole.
+- **A file too long for one call is not read blindly.** A plain
+  `read-file '<path>'` returns a map of it instead — its size, an outline
+  (headings and definitions, or a sample of its lines) and the ways to read
+  it — under a `[read-file: too long for one read …]` line. Decide from the
+  map: a `start` / `end` range for the part you need, `grep` for the lines
+  that matter, or `'full=true'` to read all of it, one call after another —
+  each call stops at the last whole line that fits and ends with a
+  `[read-file: output capped …]` line naming the next `start` / `end`.
+- The text after `>` says why you are reading; the result is the file's
+  text either way.
 "#;
 
 pub const WRITE_FILE_SEED_MD: &str = r#"---
@@ -244,9 +253,12 @@ Behaviour:
   of the file instead of replacing it. Write a large file in parts — one
   reply can only hold so much, and a call cut off mid-body never runs:
 
-      write-file 'out.txt' '<first 20 lines>' > confirm the first part
-      write-file 'out.txt' '<next 20 lines>' 'append=true' > confirm the second part
+      write-file 'out.txt' '<first 20 lines>\n' > confirm the first part
+      write-file 'out.txt' '<next 20 lines>\n' 'append=true' > confirm the second part
 
+- A part is added exactly where the file ends. **End every part with `\n`**,
+  or the next part continues the last line of this one; the summary says so
+  when that happens.
 - Returns the number of bytes written in the outcome summary.
 "#;
 
@@ -363,7 +375,7 @@ impl Skill for RunCli {
             format!("ran in PowerShell — {why}, which cmd.exe does not have; call run-pwsh for PowerShell")
         });
         let run = ShellRun { exe, shell: kind, command: &command, note };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout())).await
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
     }
 }
 
@@ -467,6 +479,7 @@ async fn run_shell(
     run: ShellRun<'_>,
     ctx: &SkillContext,
     limit: Duration,
+    max: Duration,
 ) -> SkillOutcome {
     let exe = run.exe;
     if let Some(session) = &ctx.sub.spill_label {
@@ -487,7 +500,7 @@ async fn run_shell(
     let output = match timeout(limit, child.wait_with_output()).await {
         Ok(Ok(o))  => o,
         Ok(Err(e)) => return err(&format!("wait {exe}: {e}")),
-        Err(_)     => return err(&format!("timeout after {}s", limit.as_secs())),
+        Err(_)     => return err(&shell::timeout_message(limit, max)),
     };
 
     let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -544,7 +557,7 @@ impl Skill for RunPwsh {
             return start_background(&self.0, "pwsh", &command, cmd, &ctx);
         }
         let run = ShellRun { exe, shell: Shell::PowerShell, command: &command, note: None };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout())).await
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
     }
 }
 
@@ -570,7 +583,7 @@ impl Skill for ReadFile {
     fn name(&self) -> &str { READ_FILE_NAME }
     fn description(&self) -> &str { READ_FILE_DESCRIPTION }
     fn positional_args(&self) -> Vec<String> { vec!["path".into()] }
-    fn optional_args(&self) -> Vec<String> { vec!["start".into(), "end".into()] }
+    fn optional_args(&self) -> Vec<String> { vec!["start".into(), "end".into(), "full".into()] }
     fn concurrency(&self, _args: &Value) -> Concurrency {
         Concurrency::Parallel
     }
@@ -614,7 +627,13 @@ impl Skill for ReadFile {
         // numeric strings (the text protocol only carries strings).
         let start = parse_line_arg(args.get("start"));
         let end = parse_line_arg(args.get("end"));
-        let page = numbered_page(&text, start, end, path, READ_FILE_MAX_BYTES);
+        // A bool from a JSON call, `'full=true'` from the text protocol.
+        let full = crate::control::flag_arg(args.get("full"));
+        let page = if start.is_none() && end.is_none() && !full {
+            whole_or_map(&text, path, READ_FILE_MAX_BYTES)
+        } else {
+            numbered_page(&text, start, end, path, READ_FILE_MAX_BYTES)
+        };
         SkillOutcome {
             ok:      true,
             // The model asked for a file in its working directory and is
@@ -636,10 +655,123 @@ impl Skill for ReadFile {
 /// last whole line that fits and says how to read on.
 pub const READ_FILE_MAX_BYTES: usize = 48 * 1024;
 
-/// How the line that ends a capped read begins. The sub-agent keeps that
-/// line when it summarises the result: the way to the rest of the file has
-/// to survive the paraphrase.
+/// How the line that ends a capped read begins.
 pub const READ_FILE_CAP_MARK: &str = "[read-file: output capped";
+
+/// How a [`file_map`] begins.
+pub const READ_FILE_MAP_MARK: &str = "[read-file: too long for one read";
+
+/// What a plain `read-file '<path>'` returns: the whole file when its
+/// numbered text fits `cap`, a [`file_map`] when it does not.
+///
+/// A plain read used to return the first `cap` bytes of a long file, so the
+/// model paid 12 K tokens for a head it had not chosen before it learned
+/// how long the file was. It now sees the size and the outline first and
+/// picks: a range, a search, or `'full=true'`.
+fn whole_or_map(text: &str, path: &str, cap: usize) -> String {
+    let whole = numbered_range(text, None, None);
+    if whole.len() <= cap { whole } else { file_map(text, path, cap) }
+}
+
+/// Bytes a numbered row adds to its line: the `{n:>5}` column, the tab and
+/// the newline.
+const ROW_OVERHEAD: usize = 7;
+
+/// Most rows a [`file_map`] outline lists, and most characters of each.
+const MAP_ROWS: usize = 32;
+const MAP_ROW_CHARS: usize = 100;
+
+/// `max` of `items`, evenly spread and always holding the first and last.
+fn spread(items: Vec<usize>, max: usize) -> Vec<usize> {
+    if items.len() <= max {
+        return items;
+    }
+    (0..max).map(|i| items[i * (items.len() - 1) / (max - 1)]).collect()
+}
+
+/// A line a reader steers by: a markdown heading, a `[section]`, or a
+/// definition at the top level or one step in.
+fn is_landmark(line: &str) -> bool {
+    const DEFS: [&str; 17] = [
+        "fn ", "pub ", "impl ", "struct ", "enum ", "trait ", "mod ", "class ", "def ",
+        "function ", "interface ", "async ", "export ", "func ", "type ", "namespace ", "sub ",
+    ];
+    let body = line.trim_start();
+    if line.len() - body.len() > 4 {
+        return false;
+    }
+    (body.starts_with('#') && body.trim_start_matches('#').starts_with(' '))
+        || (body.starts_with('[') && body.trim_end().ends_with(']'))
+        || DEFS.iter().any(|d| body.starts_with(d))
+}
+
+/// What a plain read of a file too long for one call returns instead of a
+/// blind first page: how big it is, an outline to steer by, and the calls
+/// that read it. Nothing here is the file's text, and it says so.
+fn file_map(text: &str, path: &str, cap: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let quoted = path.replace('\'', "\\'");
+    let numbered: usize = lines.iter().map(|l| l.len() + ROW_OVERHEAD).sum();
+    let (longest_at, longest) = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.len()))
+        .max_by_key(|&(n, len)| (len, std::cmp::Reverse(n)))
+        .unwrap_or((1, 0));
+    // How many lines the first call would hold, its `[lines …]` header
+    // included.
+    let mut used = 64;
+    let first_page = lines
+        .iter()
+        .take_while(|l| {
+            used += l.len() + ROW_OVERHEAD;
+            used <= cap
+        })
+        .count();
+
+    let mut out = format!(
+        "{READ_FILE_MAP_MARK} — {path} has {total} lines, {} bytes (about {} tokens), and one \
+         call holds about {} KB. This is a map of the file, not its text.]\n",
+        text.len(),
+        text.len() / 4,
+        cap / 1024,
+    );
+    out.push_str(&format!("longest line: {longest} bytes (line {longest_at})\n"));
+
+    let landmarks: Vec<usize> = (0..total).filter(|&i| is_landmark(lines[i])).collect();
+    let (label, picks) = if landmarks.len() >= 3 {
+        ("headings and definitions", spread(landmarks, MAP_ROWS))
+    } else {
+        ("a sample of its lines", spread((0..total).collect(), MAP_ROWS))
+    };
+    out.push_str(&format!("outline — {label} (line number, then how the line starts):\n"));
+    for i in picks {
+        let head: String = lines[i].chars().take(MAP_ROW_CHARS).collect();
+        let more = if head.len() < lines[i].len() { "…" } else { "" };
+        out.push_str(&format!("{:>5}\t{head}{more}\n", i + 1));
+    }
+
+    out.push_str("how to read it — pick what the task needs:\n");
+    if first_page == 0 {
+        out.push_str(&format!(
+            "- line 1 alone is longer than one call: search the file with {GREP_NAME} or \
+             {RUN_PWSH_NAME} rather than reading it\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "- part of it: read-file '{quoted}' 'start=1' 'end={first_page}' — about \
+             {first_page} lines of this file fit one call\n"
+        ));
+    }
+    out.push_str(&format!(
+        "- only the lines that matter: {GREP_NAME} '<regex>' '{quoted}'\n\
+         - all of it, in about {} calls: read-file '{quoted}' 'full=true', then follow the \
+         line each call ends with",
+        numbered.div_ceil(cap).max(2),
+    ));
+    out
+}
 
 /// [`numbered_range`], cut to `cap` bytes at a line boundary. A cut read
 /// opens with the range it shows and ends with a [`READ_FILE_CAP_MARK`]
@@ -788,6 +920,15 @@ impl Skill for WriteFile {
         } else {
             fs::metadata(&resolved).ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
         };
+        // A part added to a file that stops mid-line continues that line.
+        // `sessions/123` wrote 111 one-line prompts in four parts, none
+        // ending in `\n`: three pairs of prompts merged, and each merge
+        // cost a read and an edit to take apart.
+        let joins = append
+            && !content.is_empty()
+            && !content.starts_with('\n')
+            && !content.starts_with("\r\n")
+            && ends_mid_line(&resolved);
         let result = if append {
             append_text(&resolved, &content)
         } else {
@@ -810,11 +951,33 @@ impl Skill for WriteFile {
                 if bom {
                     summary.push_str(BOM_NOTE);
                 }
+                if joins {
+                    summary.push_str(JOINED_NOTE);
+                } else if content.contains('\n') && !content.ends_with('\n') {
+                    summary.push_str(OPEN_LINE_NOTE);
+                }
                 SkillOutcome { ok: true, summary }
             }
             Err(e) => err(&format!("write {}: {e}", resolved.display())),
         }
     }
+}
+
+/// Said when an appended part landed on the end of an unfinished line.
+const JOINED_NOTE: &str = " — the file did not end with a line break, so this text continues \
+     its last line; if it was meant to start a new line, split that line with edit-file, and \
+     end every part with \\n";
+
+/// Said when several lines were written and the last has no line break.
+const OPEN_LINE_NOTE: &str = " — the text ends without a line break, so an 'append=true' call \
+     would continue its last line; start that part with \\n, and end every part with \\n";
+
+/// Whether the file at `path` has content that does not end in a newline.
+fn ends_mid_line(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut last = [0u8; 1];
+    f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// UTF-8's byte-order mark, as text.
@@ -1582,6 +1745,93 @@ mod tests {
         assert!(!out.summary.contains("replaced"), "{}", out.summary);
     }
 
+    /// `sessions/123`: three appended parts each landed on the last line of
+    /// the part before. The write that leaves a line open says so, and so
+    /// does the append that continues one.
+    #[tokio::test]
+    async fn a_part_that_joins_the_last_line_says_so() {
+        let dir = tempdir();
+        let w = WriteFile::new(dir.clone());
+        let out = w.run(json!({ "path": "p.txt", "content": "one\ntwo" }), ctx()).await;
+        assert!(out.summary.contains("ends without a line break"), "{}", out.summary);
+        let out = w.run(json!({ "path": "p.txt", "content": "three\nfour\n", "append": true }), ctx()).await;
+        assert!(out.ok);
+        assert!(out.summary.contains("continues its last line"), "{}", out.summary);
+        assert_eq!(std::fs::read_to_string(dir.join("p.txt")).unwrap(), "one\ntwothree\nfour\n");
+        // Parts that end their lines, a part that opens with one, a single
+        // word and a new file have nothing to report.
+        for (content, append) in
+            [("five\n", true), ("six", true), ("seven", true), ("\neight\n", true), ("a\nb\n", false), ("word", false)]
+        {
+            let out = w.run(json!({ "path": "p.txt", "content": content, "append": append }), ctx()).await;
+            if content == "seven" {
+                assert!(out.summary.contains("continues its last line"), "{}", out.summary);
+            } else {
+                assert!(!out.summary.contains("line break"), "{content:?}: {}", out.summary);
+            }
+        }
+        let out = w.run(json!({ "path": "new.txt", "content": "x\n", "append": true }), ctx()).await;
+        assert!(!out.summary.contains("line break"), "{}", out.summary);
+    }
+
+    /// `sessions/123`, `sessions/124`: a plain read is the file itself,
+    /// whole — and one too long for a call is mapped before it is read.
+    #[tokio::test]
+    async fn a_file_too_long_for_one_read_is_mapped_first() {
+        let dir = tempdir();
+        let r = ReadFile::new(dir.clone());
+        assert_eq!(r.optional_args(), vec!["start".to_string(), "end".to_string(), "full".to_string()]);
+
+        // 40 KB of text fits one call: every line comes back, as written.
+        let body: String = (1..=400).map(|i| format!("line {i} {}\n", "y".repeat(90))).collect();
+        std::fs::write(dir.join("fits.txt"), &body).unwrap();
+        let out = r.run(json!({ "path": "fits.txt" }), ctx()).await;
+        assert!(out.summary.starts_with("    1\tline 1 y"), "{}", &out.summary[..40]);
+        assert_eq!(out.summary.lines().count(), 400);
+        assert!(out.summary.ends_with(&format!("  400\tline 400 {}", "y".repeat(90))));
+
+        // A long markdown file: its headings are the outline.
+        let mut doc = String::new();
+        for s in 1..=30 {
+            doc.push_str(&format!("## Section {s}\n\n"));
+            for _ in 0..12 {
+                doc.push_str(&format!("{}\n", "prose ".repeat(40)));
+            }
+        }
+        std::fs::write(dir.join("doc.md"), &doc).unwrap();
+        let out = r.run(json!({ "path": "doc.md" }), ctx()).await;
+        assert!(out.ok);
+        assert!(out.summary.starts_with(READ_FILE_MAP_MARK), "{}", &out.summary[..80]);
+        assert!(out.summary.len() < 6_000, "{}", out.summary.len());
+        assert!(out.summary.contains("doc.md has 420 lines"), "{}", out.summary);
+        assert!(out.summary.contains("not its text"), "{}", out.summary);
+        assert!(out.summary.contains("headings and definitions"), "{}", out.summary);
+        assert!(out.summary.contains("    1\t## Section 1\n"), "{}", out.summary);
+        assert!(out.summary.contains("  407\t## Section 30\n"), "{}", out.summary);
+        assert!(out.summary.contains("grep '<regex>' 'doc.md'"), "{}", out.summary);
+        assert!(out.summary.ends_with("then follow the line each call ends with"), "{}", out.summary);
+        // The range it offers is one that fits a call, whole.
+        let end: usize = out.summary.split("'end=").nth(1).unwrap().split('\'').next().unwrap().parse().unwrap();
+        let part = r.run(json!({ "path": "doc.md", "start": 1, "end": end }), ctx()).await;
+        assert!(!part.summary.contains(READ_FILE_CAP_MARK), "{end}");
+        assert!(part.summary.len() <= READ_FILE_MAX_BYTES + 64, "{}", part.summary.len());
+        assert!(part.summary.lines().last().unwrap().starts_with(&format!("{end:>5}\t")));
+
+        // No landmarks: a sample of lines, first and last included, cut short.
+        let flat: String = (1..=200).map(|i| format!("row {i} {}\n", "z".repeat(400))).collect();
+        std::fs::write(dir.join("flat.txt"), &flat).unwrap();
+        let out = r.run(json!({ "path": "flat.txt" }), ctx()).await;
+        assert!(out.summary.contains("a sample of its lines"), "{}", out.summary);
+        assert!(out.summary.contains("    1\trow 1 z") && out.summary.contains("  200\trow 200 z"), "{}", out.summary);
+        assert!(out.summary.contains("…\n"), "{}", out.summary);
+
+        // One line longer than a call cannot be read by range.
+        std::fs::write(dir.join("one.json"), "y".repeat(100_000)).unwrap();
+        let out = r.run(json!({ "path": "one.json" }), ctx()).await;
+        assert!(out.summary.contains("line 1 alone is longer than one call"), "{}", out.summary);
+        assert!(out.summary.contains("longest line: 100000 bytes (line 1)"), "{}", out.summary);
+    }
+
     /// `sessions/95`: a 325 KB file came back whole and overflowed the
     /// window. A read over the cap stops at a line boundary and names the
     /// call that reads on.
@@ -1592,7 +1842,7 @@ mod tests {
         let body: String = (0..124).map(|_| format!("{line}\n")).collect();
         std::fs::write(dir.join("wk.txt"), &body).unwrap();
         let r = ReadFile::new(dir.clone());
-        let out = r.run(json!({ "path": "wk.txt" }), ctx()).await;
+        let out = r.run(json!({ "path": "wk.txt", "full": "true" }), ctx()).await;
         assert!(out.ok);
         assert!(out.summary.len() <= READ_FILE_MAX_BYTES + 512, "{}", out.summary.len());
         // Each numbered row is 2 607 bytes: 18 fit in 48 KB.
@@ -1606,7 +1856,7 @@ mod tests {
         assert!(out.summary.lines().last().unwrap().starts_with("   36\t"));
         // One line longer than the cap is shown up to the cap, and says so.
         std::fs::write(dir.join("one.json"), "y".repeat(100_000)).unwrap();
-        let out = r.run(json!({ "path": "one.json" }), ctx()).await;
+        let out = r.run(json!({ "path": "one.json", "full": true }), ctx()).await;
         assert!(out.summary.len() <= READ_FILE_MAX_BYTES + 512, "{}", out.summary.len());
         assert!(out.summary.contains("line 1 is 100000 bytes long"), "{}", out.summary.lines().last().unwrap());
     }
@@ -2038,5 +2288,21 @@ mod tests {
             .await;
         assert!(!out.ok);
         assert!(out.summary.contains("--- hint ---") && out.summary.contains("$($i+1)"), "{}", out.summary);
+    }
+
+    /// f7ec053282d8: a command that runs out of time is told the ways out.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_pwsh_timeout_carries_a_hint() {
+        let out = RunPwsh(None)
+            .run(json!({ "command": "Start-Sleep -Seconds 20", "timeout_secs": 1 }), ctx())
+            .await;
+        assert!(!out.ok);
+        assert!(out.summary.starts_with("timeout after 1s\n--- hint ---\n"), "{}", out.summary);
+        assert!(
+            out.summary.contains("'timeout_secs=N'") && out.summary.contains("'background=true'"),
+            "{}",
+            out.summary
+        );
     }
 }

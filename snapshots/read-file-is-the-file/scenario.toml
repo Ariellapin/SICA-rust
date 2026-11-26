@@ -1,0 +1,2 @@
+description = "a file that fits one call reaches the model as its own text, line for line, not as a summary of it: no summariser request is made for a read"
+window = 32768

@@ -29,5 +29,9 @@ Behaviour:
   and a call cut off mid-body never runs. Write the first part, then add
   each further part with `'append=true'`:
 
-      write-file 'out.txt' '<first 20 lines>' > confirm the first part
-      write-file 'out.txt' '<next 20 lines>' 'append=true' > confirm the second part
+      write-file 'out.txt' '<first 20 lines>\n' > confirm the first part
+      write-file 'out.txt' '<next 20 lines>\n' 'append=true' > confirm the second part
+
+  A part is added exactly where the file ends. **End every part with `\n`**,
+  or the next part continues the last line of this one; the summary says so
+  when that happens.
