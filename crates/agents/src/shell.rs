@@ -356,6 +356,48 @@ fn scan_double(c: &[(usize, char)], i: &mut usize, open: (usize, char)) -> Optio
     }
 }
 
+/// Whether a double-quoted string in `command` is closed by a `"` that has
+/// a backslash before it and more of the same word after it — `r\"C:\x`,
+/// `(\"base\"` — which is a quote the model meant to escape. PowerShell's
+/// escape is the backtick, so the string ends there. A path that ends in a
+/// backslash (`"C:\dir\"`, followed by a space, a bracket or nothing) is
+/// not one, and neither is `\"` inside a single-quoted string, where it is
+/// the right way to hand a quote to a program.
+fn backslash_quote_ends_string(command: &str) -> bool {
+    let c: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        i += 1;
+        if ch == '`' {
+            i += 1;
+        } else if is_single_quote(ch) {
+            // `''` inside the string reads as two adjacent strings here,
+            // which lands in the same place.
+            while i < c.len() && !is_single_quote(c[i]) {
+                i += 1;
+            }
+            i += 1;
+        } else if is_double_quote(ch) {
+            while i < c.len() {
+                if c[i] == '`' || (is_double_quote(c[i]) && c.get(i + 1).is_some_and(|n| is_double_quote(*n))) {
+                    i += 2;
+                } else if is_double_quote(c[i]) {
+                    let glued = c.get(i + 1).is_some_and(|n| !n.is_whitespace() && !")]},;|".contains(*n));
+                    if c[i - 1] == '\\' && glued {
+                        return true;
+                    }
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The failures with a fixed answer.
 fn known_failure(shell: Shell, command: &str, stderr: &str) -> Option<&'static str> {
     let lower = stderr.to_ascii_lowercase();
@@ -390,6 +432,19 @@ fn known_failure(shell: Shell, command: &str, stderr: &str) -> Option<&'static s
                     "the command reaches PowerShell exactly as written between the outer \
                      quotes — do not double (`''`) or backslash-escape (`\\\"`) the quotes \
                      inside it.",
+                );
+            }
+            // PowerShell parsed the command, so there is no ParserError to
+            // go by: the `\"` closed the string and the program was handed
+            // the pieces (ticket 0ffa2ebf12db, a `python -c "…\"…\"…"` whose
+            // SyntaxError the model then blamed on a trailing backslash).
+            if backslash_quote_ends_string(command) {
+                return Some(
+                    "`\\\"` is not an escape in PowerShell: the `\"` after the backslash still \
+                     ends the string, so the command was cut into pieces there and the program \
+                     got different text than you wrote. Use single quotes for the inner \
+                     strings, or — for a script in another language (`python -c`, `node -e`) — \
+                     save it with write-file and run the file.",
                 );
             }
             if stderr.contains("TerminatorExpectedAtEndOfString")
@@ -548,6 +603,32 @@ mod tests {
         assert_eq!(failure_hint(Shell::Cmd, "echo 'x", err), None);
         // A script's own unterminated string is the encoding hint's case.
         assert!(failure_hint(ps, "& .\\x.ps1 'a", err).unwrap().contains("byte-order mark"));
+    }
+
+    /// 0ffa2ebf12db: the command as the model sent it. PowerShell ran it,
+    /// so the only error was Python's, about text Python never should have
+    /// been given.
+    #[test]
+    fn a_backslash_escaped_quote_is_named_without_a_parser_error() {
+        let ps = Shell::PowerShell;
+        let cmd = "python -c \"\nimport io\nbase = r\\\"C:\\Pograms\\Wildcards\\x-10.txt\\\"\n\
+                   for label, p in [(\\\"base\\\", base)]:\n    print(label)\n\"";
+        let err = "  File \"<string>\", line 3\r\n    base = r\" C:\\Pograms\\Wildcards\\x-10.txt\\\r\n\
+                   SyntaxError: unterminated string literal (detected at line 4)";
+        let hint = failure_hint(ps, cmd, err).expect("a hint");
+        assert!(hint.contains("not an escape in PowerShell") && hint.contains("write-file"), "{hint}");
+
+        // A path that ends in a backslash, a regex, and a quote handed to a
+        // program from a single-quoted string are all fine as written.
+        for ok in [
+            "Get-ChildItem \"C:\\Pograms\\Wildcards\\\" -Filter *.txt",
+            "(Get-Item \"C:\\dir\\\").Name; \"x\" -split \"\\\\\"",
+            "python -c 'print(\\\"hi\\\")'",
+            "$s = \"say `\"hi`\" and \"\"bye\"\"\"",
+        ] {
+            assert_eq!(failure_hint(ps, ok, "boom"), None, "{ok}");
+        }
+        assert_eq!(failure_hint(Shell::Cmd, cmd, err), None, "cmd.exe does read `\\\"`");
     }
 
     /// f7ec053282d8: a timeout names the ways out, and only offers more

@@ -6,6 +6,11 @@ use serde_json::{Map, Value};
 use crate::parse_tool_call::ToolCall;
 use crate::skill::Skill;
 
+/// A skill name as models misspell it, folded: lower case, `_` for `-`.
+fn normal_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('_', "-")
+}
+
 #[derive(Default, Clone)]
 pub struct SkillRegistry {
     pub by_name: HashMap<String, Arc<dyn Skill>>,
@@ -43,6 +48,39 @@ impl SkillRegistry {
     /// needs to read a one-argument call verbatim.
     pub fn arity(&self, name: &str) -> Option<usize> {
         self.by_name.get(name).map(|s| s.positional_args().len())
+    }
+
+    /// What a call to a name nobody registered is told. A bare "unknown
+    /// skill `x`" leaves the model to guess again; this names the skills
+    /// spelled most like it, or says where the list is.
+    pub fn unknown_skill_message(&self, name: &str) -> String {
+        let wanted = normal_name(name);
+        let mut near: Vec<&str> = self
+            .by_name
+            .keys()
+            .map(String::as_str)
+            .filter(|k| {
+                let k = normal_name(k);
+                k == wanted
+                    || (wanted.len() >= 3 && (k.contains(&wanted) || wanted.contains(&k)))
+                    || k.split('-').any(|part| part.len() >= 4 && wanted.split('-').any(|w| w == part))
+            })
+            .collect();
+        near.sort_unstable();
+        // The same name in another spelling (`read_file`) is the answer.
+        if let Some(same) = near.iter().copied().find(|k| normal_name(k) == wanted) {
+            near = vec![same];
+        }
+        near.truncate(4);
+        if near.is_empty() {
+            format!(
+                "unknown skill `{name}` — nothing ran. Call only the skills listed in the \
+                 system prompt, by their exact names."
+            )
+        } else {
+            let list = near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            format!("unknown skill `{name}` — nothing ran. Did you mean {list}?")
+        }
     }
 
     /// A cheap dispatch view: this registry minus the named skills. Used
@@ -331,6 +369,32 @@ mod tests {
         let (_, args) = reg.resolve(&call).unwrap();
         assert_eq!(args["path"], "a.md");
         assert_eq!(args["content"], "hi");
+    }
+
+    struct Named(&'static str);
+    #[async_trait]
+    impl Skill for Named {
+        fn name(&self) -> &str { self.0 }
+        async fn run(&self, _a: Value, _c: SkillContext) -> SkillOutcome {
+            SkillOutcome { ok: true, summary: String::new() }
+        }
+    }
+
+    #[test]
+    fn an_unknown_skill_is_told_the_names_nearest_to_it() {
+        let mut reg = SkillRegistry::new();
+        for n in ["read-file", "write-file", "edit-file", "run-pwsh", "run-cli", "grep", "glob"] {
+            reg.register(Arc::new(Named(n)));
+        }
+        let m = reg.unknown_skill_message("read_file");
+        assert!(m.starts_with("unknown skill `read_file`") && m.contains("`read-file`"), "{m}");
+        assert!(!m.contains("`grep`"), "{m}");
+        let m = reg.unknown_skill_message("pwsh");
+        assert!(m.contains("Did you mean `run-pwsh`?"), "{m}");
+        let m = reg.unknown_skill_message("file");
+        assert!(m.contains("`edit-file`, `read-file`, `write-file`"), "{m}");
+        let m = reg.unknown_skill_message("cargo");
+        assert!(m.contains("nothing ran") && !m.contains("Did you mean"), "{m}");
     }
 
     #[test]

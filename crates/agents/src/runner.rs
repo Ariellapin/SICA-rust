@@ -445,7 +445,7 @@ pub async fn run_conversation(
             }
             None => SkillOutcome {
                 ok:      false,
-                summary: format!("unknown skill `{}`", call.skill),
+                summary: r.unknown_skill_message(&call.skill),
             },
         };
         if outcome.ok { tool_ok += 1 } else { tool_err += 1 }

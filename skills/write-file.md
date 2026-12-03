@@ -18,6 +18,10 @@ One-line form (escape newlines in the content as `\n`):
 
     write-file 'notes/x.md' 'hello\nworld\n' > confirm bytes written
 
+In the one-line form `\n` in the content is always a line break. A Windows
+path can be written with single backslashes — `C:\temp\run.bat` keeps its
+`\t` and `\r` — except before an `n`: write `C:\\new` (or `C:/new`).
+
 Behaviour:
 - Parent directories are created automatically.
 - Relative paths may not escape the workspace via `..`.

@@ -1209,8 +1209,35 @@ fn split_on_expectation(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Whether what follows a `\r` escape is a line feed, escaped or real —
+/// the only place a carriage return belongs.
+fn line_feed_follows(rest: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut ahead = rest.clone();
+    match ahead.next() {
+        Some('\n') => true,
+        Some('\\') => ahead.next() == Some('n'),
+        _ => false,
+    }
+}
+
+/// Whether the text decoded so far ends inside a path that opens with a
+/// drive (`C:\…`): either the word the cursor is in, or — for a path with
+/// spaces — everything since the quote that opened it.
+fn in_drive_path(decoded: &str) -> bool {
+    fn drive(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+    }
+    let line = decoded.rsplit('\n').next().unwrap_or("");
+    let word = line.rsplit(|c: char| c.is_whitespace() || "\"'=(,;<>|".contains(c)).next().unwrap_or("");
+    let quoted = line.rsplit(['"', '\'']).next().unwrap_or("");
+    drive(word) || (quoted.len() < line.len() && drive(quoted))
+}
+
 /// Split `args_part` into zero or more quoted strings. Supports `\\`, `\n`,
-/// `\t`, `\'`, `\"` escapes inside quoted strings. Bare unquoted tokens are
+/// `\t`, `\'`, `\"` escapes inside quoted strings, and `\r` before a line
+/// feed; a `\r` anywhere else and a `\t` inside a drive path stay as
+/// written. Bare unquoted tokens are
 /// also accepted as a fallback so simple cases like `run-cli echo hi >` keep
 /// working — they're glued into one positional value.
 fn tokenize_args(args_part: &str) -> Option<Vec<String>> {
@@ -1235,6 +1262,15 @@ fn tokenize_args(args_part: &str) -> Option<Vec<String>> {
                     if let Some(esc) = chars.next() {
                         match esc {
                             'n'  => buf.push('\n'),
+                            // A Windows path written into file content
+                            // with single backslashes: `…\run-add_ids.bat`
+                            // became a carriage return and `un-add_ids.bat`
+                            // (ticket 801368d6d801, "Illegal characters in
+                            // path" from the script the model had just
+                            // written). Nobody means a CR that no line feed
+                            // follows, or a TAB in the middle of a path.
+                            'r' if !line_feed_follows(&chars) => buf.push_str("\\r"),
+                            't' if in_drive_path(&buf) => buf.push_str("\\t"),
                             't'  => buf.push('\t'),
                             'r'  => buf.push('\r'),
                             '\\' => buf.push('\\'),
@@ -1759,6 +1795,26 @@ mod tests {
     fn a_multi_argument_call_keeps_its_escapes() {
         let tc = extract_for(r#"write-file 'a.txt' 'x\ny' > confirm"#, arity).unwrap();
         assert_eq!(tc.raw_args, vec!["a.txt".to_string(), "x\ny".to_string()]);
+    }
+
+    /// 801368d6d801: a script written with a Windows path in it. `\n` is
+    /// the line break the call form asks for; the path's `\r` and `\t` are
+    /// the path's.
+    #[test]
+    fn a_windows_path_inside_content_keeps_its_r_and_t() {
+        let s = r#"write-file 'g.ps1' '$Bat = "C:\Users\User\add-ID\run-add_ids.bat"\n$Tmp = "C:\My Tools\temp\x.txt"\ncd C:\work\tests\n' > confirm"#;
+        let tc = extract_for(s, arity).unwrap();
+        assert_eq!(
+            tc.raw_args[1],
+            "$Bat = \"C:\\Users\\User\\add-ID\\run-add_ids.bat\"\n$Tmp = \"C:\\My Tools\\temp\\x.txt\"\ncd C:\\work\\tests\n"
+        );
+        // The escapes still mean what they did everywhere else.
+        let tc = extract_for(r#"write-file 'a.tsv' 'a\tb\r\nc\td\r\n' > confirm"#, arity).unwrap();
+        assert_eq!(tc.raw_args[1], "a\tb\r\nc\td\r\n");
+        let tc = extract_for(r#"write-file 'a.txt' 'see C:\x.txt:\tfine' > confirm"#, arity).unwrap();
+        assert_eq!(tc.raw_args[1], "see C:\\x.txt:\\tfine", "glued to a path, so the path's");
+        let tc = extract_for(r#"write-file 'a.txt' 'x = "C:\a"\n\ty = 1' > confirm"#, arity).unwrap();
+        assert_eq!(tc.raw_args[1], "x = \"C:\\a\"\n\ty = 1");
     }
 
     /// `sessions/93`: Qwen's native form, refused twice before the turn hit

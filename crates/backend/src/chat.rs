@@ -773,7 +773,7 @@ impl ControlState {
             return if conclude { BatchEnd::Concluded } else { BatchEnd::Continue };
         }
         let Some(skill) = skills.get(&call.name) else {
-            let msg = format!("unknown skill `{}`", call.name);
+            let msg = skills.unknown_skill_message(&call.name);
             append_tool_result(sessions, session_id, call_seq, &call.name, Some(&call.id), false, &msg, true)
                 .await;
             let args = serde_json::Value::String(call.arguments.clone());
@@ -3837,7 +3837,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                         (
                             agents::SkillOutcome {
                                 ok: false,
-                                summary: format!("unknown skill `{}`", call.skill),
+                                summary: skills.unknown_skill_message(&call.skill),
                             },
                             true,
                         )

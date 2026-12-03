@@ -2140,12 +2140,19 @@ mod tests {
     /// Windows path lost its `\t` to a TAB.
     #[test]
     fn a_decoded_escape_in_a_path_is_read_back() {
+        // The decoder has since learned to leave a drive path alone
+        // (801368d6d801); a relative one still reaches it as a TAB.
         let call = crate::parse_tool_call::extract(
             r"write-file 'C:\\work\\Wildcards\transform.ps1' 'x' > write it",
         )
         .unwrap();
+        assert_eq!(call.raw_args[0], r"C:\work\Wildcards\transform.ps1");
+        let call = crate::parse_tool_call::extract(
+            r"write-file 'work\\Wildcards\transform.ps1' 'x' > write it",
+        )
+        .unwrap();
         assert!(call.raw_args[0].contains('\t'), "the decoder still makes a TAB of it");
-        assert_eq!(restore_path_escapes(&call.raw_args[0]), r"C:\work\Wildcards\transform.ps1");
+        assert_eq!(restore_path_escapes(&call.raw_args[0]), r"work\Wildcards\transform.ps1");
         assert_eq!(restore_path_escapes("a\nb\rc"), r"a\nb\rc");
         assert!(matches!(restore_path_escapes("plain/path.txt"), std::borrow::Cow::Borrowed(_)));
         let root = PathBuf::from("/work");

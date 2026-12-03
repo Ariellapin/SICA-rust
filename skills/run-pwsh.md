@@ -24,7 +24,10 @@ The command reaches PowerShell exactly as written between the outer quotes:
 backslashes are literal (`C:\new\raw` stays a path, `\s+` stays a regex),
 and quotes inside it are fine (`-ne ' '`, `"it's"`). So do not double
 (`''`) or backslash-escape (`\"`) the quotes inside it. Put the
-` > <expectation>` straight after the closing quote.
+` > <expectation>` straight after the closing quote. PowerShell's own
+escape is the backtick, so a `\"` inside a double-quoted string ends it:
+for `python -c` or `node -e` use single quotes inside the script, or save
+the script with `write-file` and run the file.
 
 In a double-quoted string, `"$i:"` reads as a drive-qualified variable —
 write `"${i}:"`. `+` takes its type from the value on its left, so
