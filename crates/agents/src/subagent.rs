@@ -186,6 +186,11 @@ pub struct ToolSubAgent {
     /// from any policy is refused outright instead of reaching the broker.
     /// Deterministic denial for unattended runs; inherited by children.
     pub ask_denied:    bool,
+    /// The call format the connection teaches its model (`crate::dialect`).
+    /// A delegated conversation is always text-protocol, so every child
+    /// prompt and child correction is written in this form; inherited by
+    /// children. `Line` unless the backend says otherwise.
+    pub dialect:       protocol::ToolDialect,
 }
 
 impl ToolSubAgent {
@@ -209,7 +214,15 @@ impl ToolSubAgent {
             log_seq:      None,
             run_seq:      None,
             ask_denied:   false,
+            dialect:      protocol::ToolDialect::Line,
         }
+    }
+
+    /// The call format child conversations started from this call are
+    /// taught (`crate::dialect`).
+    pub fn with_dialect(mut self, dialect: protocol::ToolDialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     /// Approval policy `never` (guide §10.2): every `Ask` becomes a denial.
@@ -346,6 +359,7 @@ impl ToolSubAgent {
             fork_seed:    self.fork_seed.clone(),
             runs:         self.runs.clone(),
             cwd:          self.cwd.clone(),
+            dialect:      self.dialect,
             // A nested call is a live event only — it never reaches the
             // session log, so it inherits no seq.
             log_seq:      None,
@@ -997,6 +1011,20 @@ fn ui_output(summary: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A nested call starts children in the same format as its parent.
+    #[test]
+    fn the_dialect_is_inherited_by_nested_calls() {
+        struct Quiet;
+        impl EventSink for Quiet {
+            fn emit(&self, _: Event) {}
+        }
+        let root = ToolSubAgent::root(Arc::new(Quiet));
+        assert_eq!(root.dialect, protocol::ToolDialect::Line);
+        let root = root.with_dialect(protocol::ToolDialect::Hermes);
+        assert_eq!(root.child(7).dialect, protocol::ToolDialect::Hermes);
+        assert_eq!(root.child(7).child(8).dialect, protocol::ToolDialect::Hermes);
+    }
     use async_trait::async_trait;
     use std::sync::Mutex;
 

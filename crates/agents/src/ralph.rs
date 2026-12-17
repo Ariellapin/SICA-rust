@@ -299,7 +299,7 @@ impl Skill for Ralph {
             }
             let spec = RunSpec {
                 label:    format!("ralph round {round}/{max_rounds}"),
-                system:   round_system(catalogue.as_deref()),
+                system:   round_system(catalogue.as_deref(), ctx.sub.dialect),
                 seed:     Vec::new(), // fresh agent: no parent, no prior round
                 task:     round_task(&objective, round, max_rounds, handoff.as_ref()),
                 max_hops: MAX_ROUND_HOPS,
@@ -415,7 +415,7 @@ fn parse_rounds(v: Option<&Value>) -> u8 {
 
 /// The system prompt every round gets. Identical each time — the round is
 /// fresh, so nothing accumulates here either.
-fn round_system(catalogue: Option<&str>) -> String {
+fn round_system(catalogue: Option<&str>, dialect: protocol::ToolDialect) -> String {
     let mut charter = String::from(
         "You are one round of a fresh-agent iteration inside the sica-rust \
          desktop app. You have no memory of earlier rounds and no access to \
@@ -430,11 +430,10 @@ fn round_system(catalogue: Option<&str>) -> String {
     );
     if let Some(cat) = catalogue {
         charter.push_str(&format!(
-            "To call a tool, reply with a SINGLE line of exactly this form and \
-             nothing else:\n\n\
-             <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
+            "To call a tool, {form}\
              One tool call per reply, at most {MAX_ROUND_HOPS} in this round.\n\n\
-             Available skills:\n{cat}\n\n"
+             Available skills:\n{cat}\n\n",
+            form = crate::dialect::child_form(dialect),
         ));
     }
     charter.push_str(
@@ -507,6 +506,17 @@ fn fail(msg: &str) -> SkillOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rounds_charter_follows_the_dialect() {
+        let cat = Some("- **read-file** ('<path>')");
+        let line = round_system(cat, protocol::ToolDialect::Line);
+        assert!(line.contains("To call a tool, reply with a SINGLE line"), "{line}");
+        let xml = round_system(cat, protocol::ToolDialect::Xml);
+        assert!(xml.contains("<function=read-file>"), "{xml}");
+        assert!(!xml.contains("SINGLE line"), "{xml}");
+        assert!(xml.contains("One tool call per reply"), "{xml}");
+    }
     use crate::subagent::ToolSubAgent;
     use protocol::Event;
 
@@ -635,7 +645,7 @@ mod tests {
 
     #[test]
     fn the_round_prompt_names_the_workspace_as_the_source_of_truth() {
-        let s = round_system(None);
+        let s = round_system(None, protocol::ToolDialect::Line);
         assert!(s.contains("source of truth"));
         assert!(s.contains("no memory of earlier rounds"));
         assert!(s.contains("Grounding rule"));

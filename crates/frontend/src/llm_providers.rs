@@ -38,6 +38,13 @@ pub struct ProviderConfig {
     /// Rides the native wire, so it implies `native_tools`.
     #[serde(default)]
     pub ptc: bool,
+    /// Which call syntax the text protocol teaches this model (v34):
+    /// `line` (the default, also what an empty or unknown word means),
+    /// `json`, `hermes` or `xml` - see `protocol::ToolDialect`. Ignored
+    /// under native tool calling. The model can change it with its
+    /// `set-dialect` tool, and the frontend writes that choice back here.
+    #[serde(default)]
+    pub tool_dialect: String,
     /// Let the model emit `<think>` reasoning. Off sends
     /// `chat_template_kwargs: {"enable_thinking": false}` with every request,
     /// which llama.cpp/vLLM template away (faster, terser answers).
@@ -118,6 +125,12 @@ impl ProviderConfig {
         out
     }
 
+    /// The call syntax this file asks for. A word nobody knows is the
+    /// default rather than an error: a typo must not cost the provider.
+    pub fn dialect(&self) -> protocol::ToolDialect {
+        protocol::ToolDialect::parse(&self.tool_dialect).unwrap_or_default()
+    }
+
     /// Wire-format options for `ConnectLlm`, mapping the 0-means-auto UI
     /// convention onto `Option`s.
     pub fn llm_options(&self) -> protocol::LlmOptions {
@@ -134,6 +147,7 @@ impl ProviderConfig {
                 (true, false) => protocol::ToolMode::Native,
                 (false, _) => protocol::ToolMode::Text,
             },
+            tool_dialect: self.dialect(),
             thinking: self.thinking,
             compact: protocol::CompactPolicy {
                 threshold_pct: if self.compact_threshold_pct > 0 {
@@ -238,6 +252,7 @@ pub(crate) fn defaults() -> Vec<ProviderConfig> {
         context_window: 0,
         native_tools: false,
         ptc: false,
+        tool_dialect: String::new(),
         thinking: true,
         compact_threshold_pct: 0,
         compact_retain_pct: 0,
@@ -274,4 +289,32 @@ pub(crate) fn defaults() -> Vec<ProviderConfig> {
             ..base
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A provider file written before v34 has no `tool_dialect`, and one
+    /// with a typo in it must still load: both mean the default line.
+    #[test]
+    fn the_dialect_is_optional_and_a_bad_word_is_the_default() {
+        let mut cfg = defaults().into_iter().next().expect("a seeded provider");
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("tool_dialect"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded: ProviderConfig = toml::from_str(&old).unwrap();
+        assert_eq!(loaded.dialect(), protocol::ToolDialect::Line);
+        assert_eq!(loaded.llm_options().tool_dialect, protocol::ToolDialect::Line);
+
+        cfg.tool_dialect = "Hermes".into();
+        let back: ProviderConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.llm_options().tool_dialect, protocol::ToolDialect::Hermes);
+
+        cfg.tool_dialect = "yaml".into();
+        assert_eq!(cfg.dialect(), protocol::ToolDialect::Line);
+    }
 }

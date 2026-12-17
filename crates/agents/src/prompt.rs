@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use protocol::ToolMode;
+use protocol::{ToolDialect, ToolMode};
 
 use crate::registry::SkillRegistry;
 
@@ -35,6 +35,9 @@ pub mod order {
     pub const PERSONA: i32 = -500;
     /// `memory.md` — the workspace's durable instruction file.
     pub const MEMORY: i32 = 0;
+    /// The text protocol's call syntax when it is not the line `memory.md`
+    /// teaches (`crate::dialect`). Straight after the brief it overrides.
+    pub const DIALECT: i32 = 100;
     /// Plan-mode policy (Wave 3).
     pub const PLAN_POLICY: i32 = 500;
     /// Per-skill usage guidance — one section per skill that provides any.
@@ -268,11 +271,30 @@ pub fn for_main_agent(
     plan_policy: Option<&str>,
     persona: Option<&str>,
 ) -> Result<Rendered, PromptError> {
+    for_main_agent_in(memory, registry, mode, ToolDialect::Line, vars, plan_policy, persona)
+}
+
+/// [`for_main_agent`] for a connection with its own call syntax. Under the
+/// text protocol a dialect other than `Line` adds a `DIALECT` section that
+/// overrides the invocation form in `memory.md`; `Line` and the native
+/// modes add nothing, so their prompts are the bytes `for_main_agent`
+/// always produced.
+pub fn for_main_agent_in(
+    memory: &str,
+    registry: &SkillRegistry,
+    mode: ToolMode,
+    dialect: ToolDialect,
+    vars: &BTreeMap<String, String>,
+    plan_policy: Option<&str>,
+    persona: Option<&str>,
+) -> Result<Rendered, PromptError> {
     let mut a = Assembly::new();
     a.vars = vars.clone();
 
     if mode.native() {
         a.section(Section::new("identity", order::IDENTITY, NATIVE_IDENTITY));
+    } else if let Some(section) = crate::dialect::prompt_section(dialect) {
+        a.section(Section::new("dialect", order::DIALECT, section));
     }
     if let Some(persona) = persona.filter(|p| !p.trim().is_empty()) {
         a.section(Section::new("persona", order::PERSONA, persona));
@@ -470,6 +492,42 @@ mod tests {
         assert!(ctx.contains("Local time:"));
         assert!(ctx.contains("Working directory:"));
         assert!(ctx.contains("Model: m"));
+    }
+
+    /// A dialect other than the line `memory.md` teaches is a section right
+    /// after the brief; the default and the native modes add nothing, so
+    /// their prompts keep the bytes they had before dialects existed.
+    #[test]
+    fn a_dialect_is_a_section_after_the_brief_in_text_mode_only() {
+        let mut reg = SkillRegistry::new();
+        reg.register(Arc::new(Guided));
+        let vars = standard_vars("m");
+        let plain = for_main_agent("MEMORY BODY", &reg, ToolMode::Text, &vars, None, None).unwrap();
+        let line = for_main_agent_in(
+            "MEMORY BODY", &reg, ToolMode::Text, ToolDialect::Line, &vars, None, None,
+        )
+        .unwrap();
+        assert_eq!(plain.system, line.system);
+
+        let hermes = for_main_agent_in(
+            "MEMORY BODY", &reg, ToolMode::Text, ToolDialect::Hermes, &vars, None, None,
+        )
+        .unwrap()
+        .system;
+        assert!(
+            hermes.starts_with("MEMORY BODY\n\n## Tool-call format: hermes\n"),
+            "{hermes}"
+        );
+        assert!(hermes.contains("\"arguments\""), "{hermes}");
+        assert!(hermes.contains("## Loaded skills"), "{hermes}");
+
+        let native_plain =
+            for_main_agent("MEMORY BODY", &reg, ToolMode::Native, &vars, None, None).unwrap();
+        let native = for_main_agent_in(
+            "MEMORY BODY", &reg, ToolMode::Native, ToolDialect::Hermes, &vars, None, None,
+        )
+        .unwrap();
+        assert_eq!(native_plain.system, native.system);
     }
 
     /// `run-cli` and `run-pwsh` hand over one sentence between them, as do

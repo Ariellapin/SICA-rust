@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Default prompt-budget occupancy (percent) at which the backend folds older
 /// history into an LLM-written summary instead of letting the trimmer amputate
@@ -193,6 +193,67 @@ impl ToolMode {
     }
 }
 
+/// How a text-protocol model is asked to *write* a tool call (v34). The
+/// parser reads every one of these whatever the setting; the dialect only
+/// decides which form the prompt teaches, so a model can be asked for the
+/// shape its chat template trained it on instead of mixing that shape with
+/// the contract's line. Meaningless under [`ToolMode::native`], where the
+/// provider's own `tool_calls` carry the call.
+///
+/// - `Line` — `skill 'arg' > expectation`, the contract in `memory.md`.
+/// - `Json` — a ```` ```tool_call ```` fence around
+///   `{"skill", "args", "expectation"}`.
+/// - `Hermes` — `<tool_call>{"name", "arguments"}</tool_call>`.
+/// - `Xml` — `<function=name><parameter=key>value</parameter></function>`
+///   inside `<tool_call>` (Qwen-coder's template).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ToolDialect {
+    #[default]
+    Line,
+    Json,
+    Hermes,
+    Xml,
+}
+
+impl ToolDialect {
+    pub const ALL: [ToolDialect; 4] =
+        [ToolDialect::Line, ToolDialect::Json, ToolDialect::Hermes, ToolDialect::Xml];
+
+    /// The word a provider file, the `set-dialect` tool and the logs use.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolDialect::Line => "line",
+            ToolDialect::Json => "json",
+            ToolDialect::Hermes => "hermes",
+            ToolDialect::Xml => "xml",
+        }
+    }
+
+    /// What the setting is called where a person picks it.
+    pub fn title(self) -> &'static str {
+        match self {
+            ToolDialect::Line => "Line — skill 'arg' > expectation",
+            ToolDialect::Json => "JSON fence — ```tool_call {…}```",
+            ToolDialect::Hermes => "Hermes — <tool_call>{\"name\", \"arguments\"}",
+            ToolDialect::Xml => "XML — <function=name><parameter=…>",
+        }
+    }
+
+    /// Read a dialect word, forgiving case, quotes and the names a model
+    /// reaches for (`qwen`, `fence`). `None` for anything else — the caller
+    /// decides whether that is an error or the default.
+    pub fn parse(s: &str) -> Option<Self> {
+        let word = s.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`');
+        match word.to_ascii_lowercase().as_str() {
+            "line" | "text" | "default" => Some(ToolDialect::Line),
+            "json" | "fence" | "json-fence" | "tool_call" => Some(ToolDialect::Json),
+            "hermes" | "tool-call" | "chatml" => Some(ToolDialect::Hermes),
+            "xml" | "qwen" | "function" => Some(ToolDialect::Xml),
+            _ => None,
+        }
+    }
+}
+
 /// Tunables the frontend passes along with `ConnectLlm`. Kept as a struct so
 /// adding a knob later is one field, not a new request variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +271,11 @@ pub struct LlmOptions {
     /// OpenAI-native `tools` array, or programmatic tool calling.
     #[serde(default)]
     pub tool_mode: ToolMode,
+    /// Which call syntax the text protocol teaches (v34). Ignored when
+    /// `tool_mode` is native. The model can change it for itself with the
+    /// `set-dialect` tool, which is reported as `ToolDialectChanged`.
+    #[serde(default)]
+    pub tool_dialect: ToolDialect,
     /// Let the model emit reasoning (`<think>` blocks). When off, requests
     /// carry `chat_template_kwargs: {"enable_thinking": false}` so servers
     /// that template the toggle (llama.cpp, vLLM/Qwen) skip reasoning
@@ -234,6 +300,7 @@ impl Default for LlmOptions {
             max_tokens: None,
             context_window: None,
             tool_mode: ToolMode::Text,
+            tool_dialect: ToolDialect::Line,
             thinking: true,
             compact: CompactPolicy::default(),
             retry_always: false,
@@ -1374,6 +1441,13 @@ pub enum Event {
     /// pushed projection, so the frontend never reconciles deltas.
     MemoriesChanged {
         memories: Vec<MemoryDump>,
+    },
+    /// The model changed the text protocol's call syntax with `set-dialect`
+    /// (v34). The backend already applies it to the live connection; the
+    /// frontend writes it to the active provider's file, so the choice the
+    /// model made for itself is still there on the next connect.
+    ToolDialectChanged {
+        dialect: ToolDialect,
     },
 }
 

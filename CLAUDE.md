@@ -133,6 +133,15 @@ Seven crates, dependency direction strictly downward. Details in
   `workflow` also adds ~575 tokens of scripting reference to every system
   prompt while it is on, and the reminder tools add ~250 tokens of catalogue.
   Settings › Integrations has the switches.
+- The text protocol's call format is per provider (v34): `tool_dialect` in the
+  provider TOML (`line` | `json` | `hermes` | `xml`), and the model can change
+  it with the unlisted `set-dialect` tool. Child runs (`subagent`, `ralph`,
+  `agent-team`, `workflow`) are taught the same format through
+  `ToolSubAgent::dialect` and `dialect::child_form`. The default (`line`) must
+  keep the prompt, the envelope options, the child charters and the child-run
+  correction byte-identical — tests pin them — and every example a dialect
+  teaches has to parse (`agents::dialect` tests). See
+  [docs/notes/2026-12-17-tool-call-dialects.md](docs/notes/2026-12-17-tool-call-dialects.md).
 - Decisions the code cannot explain go in `docs/notes/<date>-<topic>.md`
   (harness guide §14.4): problem, decision, consequences, alternatives.
 - The two guide docs are CRLF like the sources (git's autocrlf checkout);

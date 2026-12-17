@@ -380,7 +380,7 @@ impl Skill for AgentTeam {
                 vec![
                     ChatMessage::text(
                         "system",
-                        teammate_system(m, &spec, catalogue.as_deref()),
+                        teammate_system(m, &spec, catalogue.as_deref(), ctx.sub.dialect),
                     ),
                     ChatMessage::text("user", format!("Your task: {}", m.task)),
                 ]
@@ -675,7 +675,12 @@ async fn synthesize(
 /// Role charter fed to one teammate as its system message. Rendered through
 /// the shared prompt assembly (persona section at the `MEMORY` slot) so all
 /// three builders in the codebase produce the same skeleton.
-fn teammate_system(mate: &Teammate, spec: &TeamSpec, catalogue: Option<&str>) -> String {
+fn teammate_system(
+    mate: &Teammate,
+    spec: &TeamSpec,
+    catalogue: Option<&str>,
+    dialect: protocol::ToolDialect,
+) -> String {
     let mut charter = format!(
         "You are `{}`, one teammate on a small agent team inside the \
          sica-rust desktop app. Work ONLY on your own task; trust your \
@@ -695,14 +700,13 @@ fn teammate_system(mate: &Teammate, spec: &TeamSpec, catalogue: Option<&str>) ->
     }
     if let Some(cat) = catalogue {
         charter.push_str(&format!(
-            "\nYou may use tools. To call one, reply with a SINGLE line of \
-             exactly this form and nothing else:\n\n\
-             <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
+            "\nYou may use tools. To call one, {form}\
              One tool call per reply, at most {MAX_TEAMMATE_HOPS} per round. \
              Every tool result you receive is labelled with an id like \
              `[id: call-2]` — quote those ids as the evidence for your \
              claims.\n\n\
-             Available skills:\n{cat}"
+             Available skills:\n{cat}",
+            form = crate::dialect::child_form(dialect),
         ));
     }
     charter.push_str(
@@ -976,7 +980,7 @@ mod tests {
             shared: "workspace is sica-rust".into(),
             rounds: 1,
         };
-        let sys = teammate_system(&spec.teammates[0], &spec, Some("- **run-cli**"));
+        let sys = teammate_system(&spec.teammates[0], &spec, Some("- **run-cli**"), protocol::ToolDialect::Line);
         assert!(sys.contains("`researcher`"));
         assert!(sys.contains("(you)"));
         assert!(sys.contains("critic"));
@@ -985,7 +989,7 @@ mod tests {
         // Without a catalogue the skills section must be absent — the
         // reporting contract stays, since `structured-output` is scoped to
         // the run rather than drawn from the registry.
-        let sys = teammate_system(&spec.teammates[1], &spec, None);
+        let sys = teammate_system(&spec.teammates[1], &spec, None, protocol::ToolDialect::Line);
         assert!(!sys.contains("Available skills"));
         assert!(sys.contains(runner::STRUCTURED_OUTPUT_NAME));
     }
@@ -1000,7 +1004,7 @@ mod tests {
         // Both with and without tools: a teammate with no tools at all is the
         // one most likely to invent output.
         for cat in [Some("- **read-file**"), None] {
-            let sys = teammate_system(&spec.teammates[0], &spec, cat);
+            let sys = teammate_system(&spec.teammates[0], &spec, cat, protocol::ToolDialect::Line);
             assert!(sys.contains("unverified"), "grounding rule missing");
             assert!(
                 sys.contains("inventing an id is worse than admitting"),
@@ -1160,13 +1164,29 @@ mod tests {
     }
 
     #[test]
+    fn a_teammates_charter_follows_the_dialect() {
+        let spec = TeamSpec {
+            teammates: vec![Teammate { role: "r".into(), task: "t".into() }],
+            shared:    String::new(),
+            rounds:    1,
+        };
+        let cat = Some("- **read-file** ('<path>')");
+        let line = teammate_system(&spec.teammates[0], &spec, cat, protocol::ToolDialect::Line);
+        assert!(line.contains("reply with a SINGLE line of exactly this form"), "{line}");
+        let json = teammate_system(&spec.teammates[0], &spec, cat, protocol::ToolDialect::Json);
+        assert!(json.contains("```tool_call\n    {\"skill\": \"read-file\""), "{json}");
+        assert!(!json.contains("SINGLE line"), "{json}");
+        assert!(json.contains("[id: call-2]"), "{json}");
+    }
+
+    #[test]
     fn charter_states_the_typed_reporting_contract() {
         let spec = TeamSpec {
             teammates: vec![Teammate { role: "r".into(), task: "t".into() }],
             shared:    String::new(),
             rounds:    1,
         };
-        let sys = teammate_system(&spec.teammates[0], &spec, Some("- **read-file**"));
+        let sys = teammate_system(&spec.teammates[0], &spec, Some("- **read-file**"), protocol::ToolDialect::Line);
         assert!(sys.contains(runner::STRUCTURED_OUTPUT_NAME), "{sys}");
         assert!(sys.contains("open_questions"));
         assert!(sys.contains("[id: call-2]"), "the id convention must be explained");

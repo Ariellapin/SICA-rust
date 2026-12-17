@@ -8,6 +8,7 @@ pub mod compact;
 pub mod context;
 pub mod control;
 pub mod delegate;
+pub mod dialect;
 pub mod goal;
 pub mod guard;
 pub mod instructions;

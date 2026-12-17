@@ -52,6 +52,9 @@ pub const CHILD_EXCLUDED: &[&str] = &[
     crate::remember::REMEMBER_NAME,
     crate::remember::RECALL_NAME,
     crate::remember::FORGET_NAME,
+    // The call syntax belongs to the connection, and a child's correction
+    // never offers the switch.
+    crate::dialect::SET_DIALECT_NAME,
 ];
 
 /// User-editable plan-mode policy, seeded once into `skills/` (never
@@ -104,6 +107,7 @@ pub fn is_control_skill(name: &str) -> bool {
         || crate::goal::is_goal_skill(name)
         || is_schedule_skill(name)
         || crate::remember::is_memory_skill(name)
+        || name == crate::dialect::SET_DIALECT_NAME
 }
 
 /// Whether a harness control's outcome is instructions (`true`) or data

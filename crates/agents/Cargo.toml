@@ -44,3 +44,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# The scripted provider (`llm::mock`), for tests that run a whole child
+# conversation.
+llm = { path = "../llm", features = ["mock"] }

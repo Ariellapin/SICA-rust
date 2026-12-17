@@ -177,6 +177,8 @@ pub enum UiEvent {
         multi: bool,
     },
     TodosChanged { session_id: u64, items: Vec<protocol::TodoItem> },
+    /// The model switched the text protocol's call syntax (`set-dialect`).
+    ToolDialectChanged { dialect: protocol::ToolDialect },
     PlanModeChanged { session_id: u64, active: bool },
     PermissionModeChanged { session_id: u64, mode: protocol::PermissionMode },
     /// The session's agent preset (`agents/*.md`) changed, or was pushed
@@ -469,6 +471,7 @@ pub fn forward_event(bridge: &Arc<UiBridge>, ev: Event) {
         Event::TodosChanged { session_id, items } => {
             UiEvent::TodosChanged { session_id, items }
         }
+        Event::ToolDialectChanged { dialect } => UiEvent::ToolDialectChanged { dialect },
         Event::PlanModeChanged { session_id, active } => {
             UiEvent::PlanModeChanged { session_id, active }
         }

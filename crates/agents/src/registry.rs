@@ -137,7 +137,7 @@ impl SkillRegistry {
         let mut out = String::new();
         for name in names {
             let Some(skill) = self.by_name.get(name) else { continue };
-            if !skill.model_invocable() {
+            if !skill.model_invocable() || !skill.listed() {
                 continue;
             }
             out.push_str("- **");
@@ -181,7 +181,7 @@ impl SkillRegistry {
             .iter()
             .filter_map(|name| {
                 let skill = self.by_name.get(*name)?;
-                if !skill.model_invocable() {
+                if !skill.model_invocable() || !skill.listed() {
                     return None;
                 }
                 // A skill that carries its own schema wins: the synthesised

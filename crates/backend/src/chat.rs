@@ -224,6 +224,9 @@ struct ControlState {
     approval_never: Arc<Mutex<HashSet<u64>>>,
     /// See [`ChatHub::memory`].
     memory:       Arc<agents::long_term::Store>,
+    /// The live connection options. `set-dialect` writes the call syntax
+    /// here, and every hop reads it back when it builds the prompt.
+    llm_opts:     Arc<Mutex<LlmOptions>>,
 }
 
 impl ControlState {
@@ -302,7 +305,12 @@ impl ControlState {
             .with_cwd(Some(root))
             .with_runs(self.runs.clone())
             .with_policies(policies)
-            .with_ask_denied(self.approval_never.lock().await.contains(&session_id));
+            .with_ask_denied(self.approval_never.lock().await.contains(&session_id))
+            // Read per dispatch, so a `set-dialect` earlier in the turn
+            // already reaches the children this call starts. Passed
+            // whatever the tool mode: a child is text-protocol even when
+            // the main agent uses native function calling.
+            .with_dialect(self.llm_opts.lock().await.tool_dialect);
         if let Some(fs) = self.failure_sink.clone() {
             sub = sub.with_failure_sink(fs);
         }
@@ -430,6 +438,42 @@ impl ControlState {
             goal: Some(goal_dump(&goal, armed)),
         });
         self.goals.lock().await.insert(session_id, goal);
+    }
+
+    /// `set-dialect`: the model picks the call syntax the text protocol
+    /// teaches it (`agents::dialect`). The live options change at once, so
+    /// the next hop's prompt carries the new form; `ToolDialectChanged`
+    /// has the frontend write it to the provider's file, which is what
+    /// makes the choice last past this connection.
+    async fn dialect_control(&self, args: &serde_json::Value) -> agents::SkillOutcome {
+        let dialect = match agents::dialect::parse_arg(args) {
+            Ok(d) => d,
+            Err(summary) => return agents::SkillOutcome { ok: false, summary },
+        };
+        let previous = {
+            let mut opts = self.llm_opts.lock().await;
+            if opts.tool_mode.native() {
+                return agents::SkillOutcome {
+                    ok: false,
+                    summary: "this connection uses native function calling — there is no \
+                              text call format to change"
+                        .into(),
+                };
+            }
+            std::mem::replace(&mut opts.tool_dialect, dialect)
+        };
+        if previous != dialect {
+            self.events.emit(Event::LogLine {
+                level:   "INFO".into(),
+                message: format!(
+                    "LLM: the model switched its tool-call format from `{}` to `{}`",
+                    previous.label(),
+                    dialect.label(),
+                ),
+            });
+            self.events.emit(Event::ToolDialectChanged { dialect });
+        }
+        agents::SkillOutcome { ok: true, summary: agents::dialect::switched_message(dialect) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -576,6 +620,8 @@ impl ControlState {
             (self.schedule_control(sessions, name, args, session_id).await, false)
         } else if agents::remember::is_memory_skill(name) {
             (self.memory_control(sessions, name, args, session_id).await, false)
+        } else if name == agents::dialect::SET_DIALECT_NAME {
+            (self.dialect_control(args).await, false)
         } else if name == agents::goal::CREATE_GOAL_NAME {
             let objective = args
                 .get("objective")
@@ -1294,6 +1340,7 @@ impl ChatHub {
             schedules:    self.schedules.clone(),
             approval_never: self.approval_never.clone(),
             memory:       self.memory.clone(),
+            llm_opts:     self.llm_opts.clone(),
             // Harness commands are the user acting directly; a turn task
             // overrides this with its own source.
             turn_source:  TurnSource::Human,
@@ -1838,13 +1885,18 @@ impl ChatHub {
                     level: "INFO".into(),
                     message: format!(
                         "LLM: ready ({base_url}, model={model}, ctx={window}, \
-                         temp={}, max_tokens={}, tools={}, thinking={})",
+                         temp={}, max_tokens={}, tools={}{}, thinking={})",
                         options.temperature,
                         options
                             .max_tokens
                             .map(|n| n.to_string())
                             .unwrap_or_else(|| "server-default".into()),
                         options.tool_mode.label(),
+                        if options.tool_mode.native() {
+                            String::new()
+                        } else {
+                            format!("/{}", options.tool_dialect.label())
+                        },
                         options.thinking,
                     ),
                 });
@@ -2281,9 +2333,9 @@ impl ChatHub {
         let Some(client) = self.llm.lock().await.clone() else {
             return (false, "no LLM connected — compaction needs the summariser".into());
         };
-        let (tool_mode, opt_max_tokens, compact_policy) = {
+        let (tool_mode, tool_dialect, opt_max_tokens, compact_policy) = {
             let opts = self.llm_opts.lock().await;
-            (opts.tool_mode, opts.max_tokens, opts.compact)
+            (opts.tool_mode, opts.tool_dialect, opts.max_tokens, opts.compact)
         };
         let window = self.context_window.load(Ordering::Relaxed);
         let reserve = opt_max_tokens.unwrap_or(4096).saturating_add(512);
@@ -2296,7 +2348,7 @@ impl ChatHub {
         };
         let (skills, persona, _) = self.effective_agent(session_id).await;
         let wh = match build_history(
-            &self.sessions, session_id, &skills, tool_mode, &model, plan_policy,
+            &self.sessions, session_id, &skills, tool_mode, tool_dialect, &model, plan_policy,
             persona.as_deref(),
         ).await {
             Ok(Some(wh)) => wh,
@@ -2945,10 +2997,11 @@ available: {}  (`/agent off` clears)", names.join(", "))
         // The options half of the request envelope. Snapshotted per turn
         // like the rest: a mid-turn settings change reaches the next turn,
         // and the envelope must describe the request that was sent. Only
-        // an overflow recovery that learns a smaller window rewrites it.
-        let mut envelope_options = {
+        // an overflow recovery that learns a smaller window rewrites it —
+        // and a `set-dialect` call, which changes the very next request.
+        let (mut envelope_options, mut envelope_dialect) = {
             let opts = self.llm_opts.lock().await;
-            envelope_options_json(&model_name, &opts, window)
+            (envelope_options_json(&model_name, &opts, window), opts.tool_dialect)
         };
         tokio::spawn(async move {
             let mut hops: u8 = 0;
@@ -3063,8 +3116,19 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 } else {
                     None
                 };
+                // Read per hop, not per turn: `set-dialect` changes it between
+                // two hops of the same turn, and the prompt has to follow.
+                let tool_dialect = {
+                    let opts = hub.llm_opts.lock().await;
+                    if opts.tool_dialect != envelope_dialect {
+                        // The envelope describes the request that is sent.
+                        envelope_dialect = opts.tool_dialect;
+                        envelope_options = envelope_options_json(&model_name, &opts, window);
+                    }
+                    opts.tool_dialect
+                };
                 let mut wh = match build_history(
-                    &sessions_map, session_id, &skills, tool_mode, &model_name, plan_policy,
+                    &sessions_map, session_id, &skills, tool_mode, tool_dialect, &model_name, plan_policy,
                     persona.as_deref(),
                 ).await {
                     Ok(Some(wh)) => wh,
@@ -3127,7 +3191,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     // back before the history is rebuilt.
                     reattach_after_compaction(&sessions_map, session_id, &hub.memory, &event_sink).await;
                     wh = match build_history(
-                        &sessions_map, session_id, &skills, tool_mode, &model_name,
+                        &sessions_map, session_id, &skills, tool_mode, tool_dialect, &model_name,
                         if plans.lock().await.get(&session_id).copied().unwrap_or(false) {
                             Some(plan_policy_text())
                         } else {
@@ -3715,7 +3779,11 @@ available: {}  (`/agent off` clears)", names.join(", "))
                             append_event(&sessions_map, session_id, EventKind::ContextInjected {
                                 surface: SurfaceOp::Append,
                                 source:  ContextSource::ToolNotice,
-                                content: agents::runner::syntax_correction(&reason),
+                                content: agents::runner::syntax_correction_in(
+                                    &reason,
+                                    hub.llm_opts.lock().await.tool_dialect,
+                                    skills.by_name.contains_key(agents::dialect::SET_DIALECT_NAME),
+                                ),
                             })
                             .await;
                             continue;
@@ -4214,7 +4282,7 @@ fn one_line(text: &str, cap: usize) -> String {
 /// base URL and the API key are provider configuration, not part of what
 /// the model was asked, and one of them is a secret.
 fn envelope_options_json(model: &str, opts: &protocol::LlmOptions, window: u32) -> String {
-    serde_json::json!({
+    let mut options = serde_json::json!({
         "model":          model,
         "temperature":    opts.temperature,
         "max_tokens":     opts.max_tokens,
@@ -4225,8 +4293,13 @@ fn envelope_options_json(model: &str, opts: &protocol::LlmOptions, window: u32) 
             "threshold_pct": opts.compact.threshold_pct,
             "retain_pct":    opts.compact.retain_pct,
         },
-    })
-    .to_string()
+    });
+    // Only when it is not the default: every recorded envelope predates
+    // dialects, and a key they lack would read as a change of options.
+    if !opts.tool_mode.native() && opts.tool_dialect != protocol::ToolDialect::Line {
+        options["tool_dialect"] = opts.tool_dialect.label().into();
+    }
+    options.to_string()
 }
 
 /// Append the request envelope for the hop about to run, unless the log
@@ -5682,6 +5755,7 @@ async fn build_history(
     session_id: u64,
     skills: &SkillRegistry,
     mode: protocol::ToolMode,
+    dialect: protocol::ToolDialect,
     model: &str,
     plan_policy: Option<String>,
     persona: Option<&str>,
@@ -5693,10 +5767,11 @@ async fn build_history(
     };
     let cwd = cwd.unwrap_or_else(sica_core::paths::working_dir);
     let messages: Vec<Message> = entries.iter().map(|e| e.message.clone()).collect();
-    let mut wh = build_wire_history(
+    let mut wh = build_wire_history_in(
         &messages,
         skills,
         mode,
+        dialect,
         model,
         plan_policy.as_deref(),
         persona,
@@ -5747,10 +5822,29 @@ fn tools_for(skills: &SkillRegistry, mode: protocol::ToolMode) -> Option<serde_j
 /// every derived message to its wire form. Tool-role messages are surfaced
 /// to the local server as `user` content so even llama.cpp builds without
 /// OpenAI tool-call awareness can read the result.
+#[cfg(test)]
 fn build_wire_history(
     messages: &[Message],
     skills: &SkillRegistry,
     mode: protocol::ToolMode,
+    model: &str,
+    plan_policy: Option<&str>,
+    persona: Option<&str>,
+    cwd: &Path,
+) -> Result<WireHistory, agents::prompt::PromptError> {
+    build_wire_history_in(
+        messages, skills, mode, protocol::ToolDialect::Line, model, plan_policy, persona, cwd,
+    )
+}
+
+/// [`build_wire_history`] with the connection's call syntax
+/// (`agents::dialect`), which only the system prompt reads.
+#[allow(clippy::too_many_arguments)]
+fn build_wire_history_in(
+    messages: &[Message],
+    skills: &SkillRegistry,
+    mode: protocol::ToolMode,
+    dialect: protocol::ToolDialect,
     model: &str,
     plan_policy: Option<&str>,
     persona: Option<&str>,
@@ -5765,7 +5859,7 @@ fn build_wire_history(
     }
     let vars = agents::prompt::standard_vars_in(model, cwd);
     let rendered =
-        agents::prompt::for_main_agent(&mem, skills, mode, &vars, plan_policy, persona)?;
+        agents::prompt::for_main_agent_in(&mem, skills, mode, dialect, &vars, plan_policy, persona)?;
     let tools_json = tools_for(skills, mode);
 
     let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
@@ -6414,6 +6508,7 @@ mod tests {
             schedules: Arc::new(Mutex::new(HashMap::new())),
             approval_never: Arc::new(Mutex::new(HashSet::new())),
             memory: Arc::new(agents::long_term::Store::at(scratch_store("control"))),
+            llm_opts: Arc::new(Mutex::new(LlmOptions::default())),
         };
         (cs, Arc::new(Mutex::new(HashMap::new())), cap)
     }
@@ -6561,6 +6656,76 @@ mod tests {
         let g = sessions.lock().await;
         let todos = g[&1].events.iter().filter(|e| matches!(e.kind, EventKind::TodoWrite { .. })).count();
         assert_eq!(todos, 1);
+    }
+
+    /// `set-dialect` (v34): the model's switch changes the live options the
+    /// next hop builds its prompt from, and tells the frontend so the
+    /// provider file can keep it.
+    #[tokio::test]
+    async fn set_dialect_changes_the_live_options_and_reports_it() {
+        let (cs, sessions, cap) = control();
+        with_log(&sessions, 1).await;
+        let cancel = CancellationToken::new();
+        let name = agents::dialect::SET_DIALECT_NAME;
+
+        let bad = serde_json::json!({"dialect": "yaml"});
+        let (out, conclude) = cs.handle_control(&sessions, name, &bad, "", "", 1, 0, &cancel).await;
+        assert!(!out.ok && !conclude, "{}", out.summary);
+        assert!(out.summary.contains("`hermes`"), "{}", out.summary);
+        assert_eq!(cs.llm_opts.lock().await.tool_dialect, protocol::ToolDialect::Line);
+
+        let args = serde_json::json!({"dialect": "hermes"});
+        let (out, _) = cs.handle_control(&sessions, name, &args, "", "", 1, 0, &cancel).await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.contains("<tool_call>"), "{}", out.summary);
+        assert_eq!(cs.llm_opts.lock().await.tool_dialect, protocol::ToolDialect::Hermes);
+        let changed = |cap: &Capture| {
+            cap.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, Event::ToolDialectChanged { .. }))
+                .count()
+        };
+        assert_eq!(changed(&cap), 1);
+
+        // Asking for the format already in force succeeds and reports nothing.
+        let (out, _) = cs.handle_control(&sessions, name, &args, "", "", 1, 0, &cancel).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(changed(&cap), 1);
+
+        // Native function calling has no text format to change.
+        cs.llm_opts.lock().await.tool_mode = protocol::ToolMode::Native;
+        let xml = serde_json::json!({"dialect": "xml"});
+        let (out, _) = cs.handle_control(&sessions, name, &xml, "", "", 1, 0, &cancel).await;
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(cs.llm_opts.lock().await.tool_dialect, protocol::ToolDialect::Hermes);
+    }
+
+    /// The dialect reaches the system prompt, and the default leaves the
+    /// recorded envelope options exactly as they were.
+    #[test]
+    fn the_dialect_shapes_the_prompt_and_only_a_non_default_one_is_in_the_envelope() {
+        let cwd = sica_core::paths::working_dir();
+        let build = |dialect| {
+            build_wire_history_in(
+                &[Message::user("hi")], &registry(), protocol::ToolMode::Text, dialect,
+                "test", None, None, &cwd,
+            )
+            .unwrap()
+        };
+        let line = build(protocol::ToolDialect::Line);
+        let xml = build(protocol::ToolDialect::Xml);
+        assert!(!line.system_body.contains("## Tool-call format"));
+        assert!(xml.system_body.contains("## Tool-call format: xml"), "{}", xml.system_body);
+        assert_ne!(line.envelope, xml.envelope, "a switch re-anchors the meter");
+
+        let mut opts = LlmOptions::default();
+        assert!(!envelope_options_json("m", &opts, 8192).contains("tool_dialect"));
+        opts.tool_dialect = protocol::ToolDialect::Xml;
+        assert!(envelope_options_json("m", &opts, 8192).contains("\"tool_dialect\":\"xml\""));
+        opts.tool_mode = protocol::ToolMode::Native;
+        assert!(!envelope_options_json("m", &opts, 8192).contains("tool_dialect"));
     }
 
     // ---- Memory (v32) ----

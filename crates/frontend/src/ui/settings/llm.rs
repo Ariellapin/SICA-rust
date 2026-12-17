@@ -255,6 +255,31 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                         // plain text mode. Clear it where the user can see.
                         cfg.ptc = false;
                     }
+                    {
+                        ui.horizontal(|ui| {
+                            label_cell(ui, &t, "Call format");
+                            let current = cfg.dialect();
+                            for dialect in protocol::ToolDialect::ALL {
+                                if ui
+                                    .selectable_label(current == dialect, dialect.label())
+                                    .on_hover_text(format!(
+                                        "{}. How this model is asked to write a tool \
+                                         call under the text protocol - pick the shape \
+                                         its chat template trained it on. The parser \
+                                         reads all four either way, and the model can \
+                                         switch for itself with set-dialect, which is \
+                                         saved here. Sub-agents are taught the same \
+                                         format; with native tool calling it applies \
+                                         to them only. Takes effect on next Connect.",
+                                        dialect.title(),
+                                    ))
+                                    .clicked()
+                                {
+                                    cfg.tool_dialect = dialect.label().to_string();
+                                }
+                            }
+                        });
+                    }
                     ui.checkbox(
                         &mut cfg.thinking,
                         "Thinking (model reasoning)",

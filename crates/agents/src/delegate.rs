@@ -153,7 +153,7 @@ impl Skill for Subagent {
 
         let spec = RunSpec {
             label:    self.name().to_string(),
-            system:   child_system(self.fork, catalogue.as_deref()),
+            system:   child_system(self.fork, catalogue.as_deref(), ctx.sub.dialect),
             seed,
             task:     task.clone(),
             max_hops: MAX_CHILD_HOPS,
@@ -214,7 +214,7 @@ impl Skill for Subagent {
 /// the failure mode is identical — plus the line that tells it which shape
 /// it is, since that decides whether the seeded conversation is its own
 /// work or someone else's.
-fn child_system(fork: bool, catalogue: Option<&str>) -> String {
+fn child_system(fork: bool, catalogue: Option<&str>, dialect: protocol::ToolDialect) -> String {
     let mut charter = String::from(
         "You are a delegated agent inside the sica-rust desktop app, working \
          on ONE task handed to you by the main agent. You cannot ask \
@@ -229,13 +229,12 @@ fn child_system(fork: bool, catalogue: Option<&str>) -> String {
     }
     if let Some(cat) = catalogue {
         charter.push_str(&format!(
-            "You may use tools. To call one, reply with a SINGLE line of \
-             exactly this form and nothing else:\n\n\
-             <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
+            "You may use tools. To call one, {form}\
              One tool call per reply, at most {MAX_CHILD_HOPS} in total. When \
              you have what you need, reply with your final report as plain \
              text containing no tool-call line.\n\n\
-             Available skills:\n{cat}\n\n"
+             Available skills:\n{cat}\n\n",
+            form = crate::dialect::child_form(dialect),
         ));
     }
     charter.push_str(
@@ -260,6 +259,24 @@ fn fail(msg: &str) -> SkillOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child is taught the call format its connection uses.
+    #[test]
+    fn the_childs_charter_follows_the_dialect() {
+        let cat = Some("- **read-file** ('<path>')");
+        let line = child_system(false, cat, protocol::ToolDialect::Line);
+        assert!(line.contains("reply with a SINGLE line of exactly this form"), "{line}");
+        assert!(!line.contains("<tool_call>"), "{line}");
+        let hermes = child_system(false, cat, protocol::ToolDialect::Hermes);
+        assert!(hermes.contains("<tool_call>\n    {\"name\": \"read-file\""), "{hermes}");
+        assert!(!hermes.contains("SINGLE line"), "{hermes}");
+        assert!(hermes.contains("One tool call per reply"), "{hermes}");
+        // With no tools there is no call format to state.
+        assert_eq!(
+            child_system(false, None, protocol::ToolDialect::Line),
+            child_system(false, None, protocol::ToolDialect::Hermes),
+        );
+    }
     use crate::subagent::ToolSubAgent;
     use protocol::Event;
     use std::sync::Mutex;
@@ -329,13 +346,71 @@ mod tests {
         assert!(out.summary.contains("nothing to fork"), "{}", out.summary);
     }
 
+    struct Echo;
+    #[async_trait]
+    impl Skill for Echo {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn positional_args(&self) -> Vec<String> {
+            vec!["text".into()]
+        }
+        async fn run(&self, args: Value, _ctx: SkillContext) -> SkillOutcome {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            SkillOutcome { ok: true, summary: format!("echoed {text}") }
+        }
+    }
+
+    /// One whole child conversation on a connection whose dialect is
+    /// `hermes`: the child's prompt teaches that form, a call it botches is
+    /// corrected in that form (with no switch offered), and a call written
+    /// in it runs.
+    #[tokio::test]
+    async fn a_child_is_taught_and_corrected_in_the_connections_dialect() {
+        use llm::mock::{Behaviour, MockServer};
+        // The mock pops from the back, so the script reads last reply first.
+        let server = MockServer::start(vec![
+            Behaviour::ok("The echo tool answered: echoed hi"),
+            Behaviour::ok("<tool_call>\n{\"name\": \"echo\", \"arguments\": {\"text\": \"hi\"}}\n</tool_call>"),
+            // First: a JSON body the lenient reader cannot repair.
+            Behaviour::ok("```tool_call\n{\"skill\": \"echo\", \"args\": {\"text\": \"hi\"}, }\n```"),
+        ])
+        .await
+        .unwrap();
+
+        let mut reg = SkillRegistry::new();
+        reg.register(Arc::new(Echo));
+        let reg = Arc::new(reg);
+        let subagent = Subagent::fresh();
+        subagent.attach_registry(&reg);
+        let sub = ToolSubAgent::root(Arc::new(Silent))
+            .with_summarizer(llm::client::LlmClient::new(server.base_url.clone(), "m", None))
+            .with_dialect(protocol::ToolDialect::Hermes);
+        let out = subagent
+            .run(serde_json::json!({"task": "say hi through echo"}), SkillContext { sub })
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.contains("echoed hi"), "{}", out.summary);
+
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 3, "prompt, correction, result");
+        let first = &requests[0].1;
+        assert!(first.contains("reply with exactly this form and nothing else"), "{first}");
+        assert!(first.contains("<tool_call>"), "{first}");
+        assert!(!first.contains("SINGLE line"), "{first}");
+        let second = &requests[1].1;
+        assert!(second.contains("in the `hermes` format this session uses"), "{second}");
+        assert!(!second.contains("set-dialect"), "a child cannot switch: {second}");
+        assert!(requests[2].1.contains("echoed hi"), "the hermes call ran");
+    }
+
     #[test]
     fn child_system_states_the_grounding_rule_and_the_seed_provenance() {
-        let fresh = child_system(false, Some("- **read-file** ('path') — read"));
+        let fresh = child_system(false, Some("- **read-file** ('path') — read"), protocol::ToolDialect::Line);
         assert!(fresh.contains("Grounding rule"));
         assert!(fresh.contains("read-file"));
         assert!(!fresh.contains("parent session's completed turns"));
-        let forked = child_system(true, None);
+        let forked = child_system(true, None, protocol::ToolDialect::Line);
         assert!(forked.contains("parent session's completed turns"));
         assert!(forked.contains("Grounding rule"));
     }

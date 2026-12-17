@@ -295,6 +295,15 @@ backend that would not start; the dispatcher files those as `fe_panic` or
 `fe_error`. See
 [notes/2026-11-03-issues-surface.md](notes/2026-11-03-issues-surface.md).
 
+v34 (call dialects) lets a provider say how its model should *write* a
+text-protocol tool call. `LlmOptions` gains `tool_dialect: ToolDialect`
+(`Line` | `Json` | `Hermes` | `Xml`, default `Line`), read from
+`tool_dialect` in the provider's TOML, and `Event::ToolDialectChanged
+{ dialect }` reports the model changing it for itself with the unlisted
+`set-dialect` tool, so the frontend can write the choice back to that file.
+See [agent-loop.md](agent-loop.md#call-dialects-v34) and
+[notes/2026-12-17-tool-call-dialects.md](notes/2026-12-17-tool-call-dialects.md).
+
 ## On-disk surfaces (all at workspace root)
 
 `sica_core::paths::workspace_root()` walks up from the running executable looking for `Cargo.toml`, so in dev everything below resolves against the repo root:

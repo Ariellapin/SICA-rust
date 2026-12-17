@@ -50,23 +50,53 @@ pub const STRUCTURED_OUTPUT_NAME: &str = "structured-output";
 /// full of quotes. The last part forbids the fallback the model would
 /// otherwise take: writing up the output it *expected* the tool to produce.
 pub fn syntax_correction(reason: &str) -> String {
+    syntax_correction_in(reason, protocol::ToolDialect::Line, false)
+}
+
+/// [`syntax_correction`] for a connection with its own call syntax
+/// (`crate::dialect`): the form shown is the one the prompt teaches, so the
+/// correction never contradicts it. With `can_switch` the notice also says
+/// the model may change the format itself — the main loop passes `true`;
+/// a child run has no `set-dialect` and passes `false`.
+pub fn syntax_correction_in(
+    reason: &str,
+    dialect: protocol::ToolDialect,
+    can_switch: bool,
+) -> String {
+    let how = match dialect {
+        protocol::ToolDialect::Line => format!(
+            "To call a tool, reply with exactly one call and nothing else: \
+             either one line,\n\n\
+             {}\n\n\
+             or, when an argument is long or full of quotes (a script, a file \
+             body), one JSON object in a fence:\n\n\
+             {}\n\n\
+             Every argument must be quoted and the expectation is required.",
+            crate::dialect::call_form(protocol::ToolDialect::Line),
+            crate::dialect::call_form(protocol::ToolDialect::Json),
+        ),
+        other => format!(
+            "To call a tool, reply with exactly one call and nothing else, in \
+             the `{}` format this session uses:\n\n\
+             {}\n\n\
+             Name every argument the way the skill's catalogue entry does.",
+            other.label(),
+            crate::dialect::call_form(other),
+        ),
+    };
+    let switch = if can_switch {
+        format!(" {}", crate::dialect::switch_hint())
+    } else {
+        String::new()
+    };
     format!(
         "That was not a valid tool call, so NOTHING ran and you received no \
          output. The parser found {reason}.\n\n\
-         To call a tool, reply with exactly one call and nothing else: \
-         either one line,\n\n    \
-         <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
-         or, when an argument is long or full of quotes (a script, a file \
-         body), one JSON object in a fence:\n\n    \
-         ```tool_call\n    \
-         {{\"skill\": \"<skill-name>\", \"args\": {{\"<arg-name>\": \"<value>\"}}, \
-         \"expectation\": \"<what you want to learn>\"}}\n    \
-         ```\n\n\
-         Every argument must be quoted and the expectation is required. \
+         {how} \
          Retry the call now if you still need it. If you do not, reply with \
          your report — but do NOT describe file contents, command output, or \
          whether a path exists unless a tool result above actually shows it; \
-         say plainly that you could not verify it instead."
+         say plainly that you could not verify it instead.{switch}"
     )
 }
 
@@ -335,7 +365,12 @@ pub async fn run_conversation(
                 });
                 if retrying {
                     nudged = true;
-                    transcript.push(ChatMessage::text("user", syntax_correction(&reason)));
+                    // In the form the child's prompt taught it. No switch
+                    // is offered: a child has no `set-dialect`.
+                    transcript.push(ChatMessage::text(
+                        "user",
+                        syntax_correction_in(&reason, sub.dialect, false),
+                    ));
                     continue;
                 }
             }
@@ -738,6 +773,41 @@ mod tests {
         assert!(text.contains(&format!("The parser found {reason}.")), "{text}");
         assert!(text.contains("```tool_call\n"), "the fence form is offered: {text}");
         assert!(text.contains("could not verify it"), "{text}");
+    }
+
+    /// A child run's correction is the text it was before dialects existed:
+    /// recordings hold it, and it never offers a switch a child cannot call.
+    #[test]
+    fn the_default_correction_keeps_its_bytes() {
+        let expected = "That was not a valid tool call, so NOTHING ran and you received no \
+             output. The parser found R.\n\n\
+             To call a tool, reply with exactly one call and nothing else: \
+             either one line,\n\n    \
+             <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
+             or, when an argument is long or full of quotes (a script, a file \
+             body), one JSON object in a fence:\n\n    \
+             ```tool_call\n    \
+             {\"skill\": \"<skill-name>\", \"args\": {\"<arg-name>\": \"<value>\"}, \
+             \"expectation\": \"<what you want to learn>\"}\n    \
+             ```\n\n\
+             Every argument must be quoted and the expectation is required. \
+             Retry the call now if you still need it. If you do not, reply with \
+             your report — but do NOT describe file contents, command output, or \
+             whether a path exists unless a tool result above actually shows it; \
+             say plainly that you could not verify it instead.";
+        assert_eq!(syntax_correction("R"), expected);
+        assert!(!syntax_correction("R").contains("set-dialect"));
+    }
+
+    #[test]
+    fn a_dialects_correction_shows_its_own_form_and_the_main_loop_offers_the_switch() {
+        let hermes = syntax_correction_in("R", protocol::ToolDialect::Hermes, true);
+        assert!(hermes.contains("<tool_call>\n"), "{hermes}");
+        assert!(!hermes.contains("\"skill\":"), "the fence form is not offered: {hermes}");
+        assert!(hermes.contains("set-dialect '<name>'"), "{hermes}");
+        let line = syntax_correction_in("R", protocol::ToolDialect::Line, true);
+        assert!(line.starts_with(&syntax_correction("R")), "{line}");
+        assert!(line.contains("`hermes`") && line.contains("`xml`"), "{line}");
     }
 
     #[test]

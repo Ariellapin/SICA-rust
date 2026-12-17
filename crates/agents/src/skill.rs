@@ -131,6 +131,16 @@ pub trait Skill: Send + Sync {
         true
     }
 
+    /// Whether the model is *told* about this skill. `false` keeps it out
+    /// of the catalogue and the `tools` array while `resolve` still accepts
+    /// a call to it — unlike [`model_invocable`](Self::model_invocable),
+    /// which refuses the call too. For a harness switch the prompt mentions
+    /// only where it is relevant (`set-dialect`), so it costs nothing on
+    /// the requests that never need it. Default `true`.
+    fn listed(&self) -> bool {
+        true
+    }
+
     /// Whether the `/` palette lists this skill (dsh's `user-invocable`).
     /// `false` hides it from the palette only — the model still sees it.
     /// Default `true`.

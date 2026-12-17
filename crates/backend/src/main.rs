@@ -269,6 +269,11 @@ async fn run(args: Args) -> Result<()> {
     skill_registry.register(Arc::new(agents::AskUser));
     skill_registry.register(Arc::new(agents::control::TodoWrite));
     skill_registry.register(Arc::new(agents::control::ExitPlanMode));
+    // `set-dialect` lets the model pick the text protocol's call syntax
+    // for itself (v34). A harness control like the two above, but
+    // unlisted: it is in no catalogue, and the model hears of it from the
+    // syntax correction and the dialect section of the prompt.
+    skill_registry.register(Arc::new(agents::dialect::SetDialect));
     // The goal skills (Wave 4, guide §12.3) are harness controls too: they
     // mutate the session log and drive the round loop, so their bodies run
     // in the hub. A goal is what lets a session keep working after the

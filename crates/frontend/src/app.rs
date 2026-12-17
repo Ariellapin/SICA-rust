@@ -1710,6 +1710,33 @@ impl App {
         crate::llm_providers::save(cfg).map_err(|e| e.to_string())
     }
 
+    /// The model changed its own call syntax (`set-dialect`). The backend
+    /// already uses it; writing it to the active provider's file is what
+    /// keeps it for the next connect, and what makes the setting per model.
+    pub fn adopt_tool_dialect(&mut self, dialect: protocol::ToolDialect) {
+        let Some(id) = self.active_provider_id.clone() else { return };
+        let Some(cfg) = self.providers.iter_mut().find(|p| p.id == id) else { return };
+        if cfg.dialect() == dialect {
+            return;
+        }
+        cfg.tool_dialect = dialect.label().to_string();
+        let title = cfg.title.clone();
+        let saved = self.save_provider(&id);
+        self.push_log(
+            LogKind::Event,
+            match saved {
+                Ok(()) => format!(
+                    "the model set its tool-call format to `{}`; saved to provider {title}",
+                    dialect.label()
+                ),
+                Err(e) => format!(
+                    "the model set its tool-call format to `{}`, but provider {title} could not be saved: {e}",
+                    dialect.label()
+                ),
+            },
+        );
+    }
+
     /// Switch the active LLM connection to the provider identified by `id`.
     /// Saves its edits, disconnects any prior connection, then issues the
     /// new ConnectLlm with that provider's URL/model/key.
@@ -2883,6 +2910,7 @@ impl App {
                     self.chat.scroll_to_bottom = true;
                 }
             }
+            UiEvent::ToolDialectChanged { dialect } => self.adopt_tool_dialect(dialect),
             UiEvent::PlanModeChanged { session_id, active } => {
                 if session_id == self.chat.session_id {
                     self.plan_active = active;

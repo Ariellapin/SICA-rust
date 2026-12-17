@@ -67,6 +67,7 @@ pub const PROGRAM_EXCLUDED: &[&str] = &[
     crate::goal::CREATE_GOAL_NAME,
     crate::goal::GET_GOAL_NAME,
     crate::goal::UPDATE_GOAL_NAME,
+    crate::dialect::SET_DIALECT_NAME,
 ];
 
 /// Wall-clock budget for one program, enforced by `on_progress`. Shorter

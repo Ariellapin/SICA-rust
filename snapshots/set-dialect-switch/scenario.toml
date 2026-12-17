@@ -1,0 +1,1 @@
+description = "the model switches its own call format with set-dialect: the next request's prompt teaches the new form, and a call written in it runs"

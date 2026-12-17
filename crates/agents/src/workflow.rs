@@ -701,7 +701,11 @@ async fn drive_inner(deps: &Deps, spec: AgentSpec, label: &str) -> Result<Dynami
     let structured = spec.schema.is_some();
     let run = RunSpec {
         label:          format!("workflow {label}"),
-        system:         child_system(deps.catalogue.as_deref().map(String::as_str), spec.max_hops),
+        system:         child_system(
+            deps.catalogue.as_deref().map(String::as_str),
+            spec.max_hops,
+            deps.sub.dialect,
+        ),
         // A workflow child is a fresh agent: what it needs to know is in the
         // prompt the script wrote, which is the whole reason the script had
         // to write it down.
@@ -754,7 +758,7 @@ async fn drive_inner(deps: &Deps, spec: AgentSpec, label: &str) -> Result<Dynami
 /// A workflow child's system prompt. Same grounding contract as a
 /// `subagent`'s — the failure mode is identical — plus the line that says
 /// nobody will follow up, because unlike a teammate it gets no second round.
-fn child_system(catalogue: Option<&str>, max_hops: u8) -> String {
+fn child_system(catalogue: Option<&str>, max_hops: u8, dialect: protocol::ToolDialect) -> String {
     let mut charter = String::from(
         "You are one agent inside a workflow running in the sica-rust desktop app, \
          working on ONE task handed to you by an orchestration script. You cannot \
@@ -763,13 +767,12 @@ fn child_system(catalogue: Option<&str>, max_hops: u8) -> String {
     );
     if let Some(cat) = catalogue {
         charter.push_str(&format!(
-            "You may use tools. To call one, reply with a SINGLE line of exactly \
-             this form and nothing else:\n\n\
-             <skill-name> '<arg1>' '<arg2>' > <what you want to learn>\n\n\
+            "You may use tools. To call one, {form}\
              One tool call per reply, at most {max_hops} in total. When you have \
              what you need, reply with your final report as plain text containing \
              no tool-call line.\n\n\
-             Available skills:\n{cat}\n\n"
+             Available skills:\n{cat}\n\n",
+            form = crate::dialect::child_form(dialect),
         ));
     }
     charter.push_str(
@@ -793,6 +796,17 @@ fn fail(msg: &str) -> SkillOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workflow_childs_charter_follows_the_dialect() {
+        let cat = Some("- **read-file** ('<path>')");
+        let line = child_system(cat, 6, protocol::ToolDialect::Line);
+        assert!(line.contains("reply with a SINGLE line of exactly this form"), "{line}");
+        let hermes = child_system(cat, 6, protocol::ToolDialect::Hermes);
+        assert!(hermes.contains("<tool_call>"), "{hermes}");
+        assert!(!hermes.contains("SINGLE line"), "{hermes}");
+        assert!(hermes.contains("at most 6 in total"), "{hermes}");
+    }
     use crate::skill::Concurrency;
 
     struct Silent;
