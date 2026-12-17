@@ -342,7 +342,13 @@ impl ToolPolicy for RepeatReminder {
         call: &CallView<'_>,
         outcome: &SkillOutcome,
     ) -> PostDecision {
-        let extra = self.observe(call.skill, call.args).into_iter().collect();
+        let extra = self
+            .tracker
+            .lock()
+            .unwrap()
+            .observe_outcome(call.skill, call.args, outcome.ok)
+            .into_iter()
+            .collect();
         PostDecision::Accept {
             summary: outcome.summary.clone(),
             extra_context: extra,

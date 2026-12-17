@@ -19,6 +19,17 @@ pub const THRESHOLDS: [u32; 3] = [3, 5, 8];
 /// Longest argument preview quoted in a notice.
 pub const PREVIEW_CHARS: usize = 500;
 
+/// Skills whose *successful* call ends the chain without counting: asking
+/// the person the same question twice is not a loop when the first one was
+/// answered, and the answer is what changes. A failed call counts like any
+/// other. (dsh's `restartCountAfter`, whose base list also names its
+/// waiting tools; `job-output` joins this list once it can wait.)
+///
+/// The harness controls (`todo-write`, the goal and memory skills) need no
+/// entry: they never reach the tracker, so a `todo-write` between two
+/// identical calls neither counts nor breaks the chain — dsh's `exclude`.
+pub const RESTART_AFTER: &[&str] = &[crate::control::ASK_USER_NAME];
+
 /// State for one session.
 #[derive(Debug, Default, Clone)]
 pub struct RepeatTracker {
@@ -42,13 +53,31 @@ impl RepeatTracker {
         }
         let full_preview = args_preview(args);
         let preview = sica_core::retain::utf8_head(&full_preview, PREVIEW_CHARS);
+        let advice = if self.count == THRESHOLDS[0] {
+            "Repeating the same call has produced the same result each time. Change the \
+             arguments, use a different tool, or explain to the user why you are stuck."
+        } else {
+            // The heads-up did not change anything: say it as a rule.
+            "The repeated calls are not making progress. Do not call this tool with these \
+             exact arguments again. Inspect the latest result and choose a different action, \
+             different arguments, or finish the task if enough evidence has been gathered."
+        };
         Some(format!(
             "You have now called `{skill}` {} times in a row with identical arguments: \
-             `{preview}`. Repeating the same call has produced the same result each time. \
-             Change the arguments, use a different tool, or explain to the user why you \
-             are stuck.",
+             `{preview}`. {advice}",
             self.count
         ))
+    }
+
+    /// [`observe`](Self::observe) for a call whose outcome is known: a
+    /// successful call to a [`RESTART_AFTER`] skill clears the chain
+    /// instead of counting.
+    pub fn observe_outcome(&mut self, skill: &str, args: &Value, ok: bool) -> Option<String> {
+        if ok && RESTART_AFTER.contains(&skill) {
+            self.reset();
+            return None;
+        }
+        self.observe(skill, args)
     }
 
     /// A new user message starts a fresh chain.
@@ -143,6 +172,44 @@ mod tests {
         t.reset();
         assert_eq!(t.count(), 0);
         assert!(t.observe("x", &Value::Null).is_none());
+        assert_eq!(t.count(), 1);
+    }
+
+    #[test]
+    fn later_notices_say_it_as_a_rule() {
+        let mut t = RepeatTracker::default();
+        let notices: Vec<String> = (0..8).filter_map(|_| t.observe("grep", &json!({"pattern": "x"}))).collect();
+        assert_eq!(notices.len(), 3);
+        assert!(notices[0].contains("explain to the user why you are stuck"), "{}", notices[0]);
+        assert!(!notices[0].contains("Do not call"), "{}", notices[0]);
+        for n in &notices[1..] {
+            assert!(n.contains("Do not call this tool with these exact arguments again"), "{n}");
+        }
+        assert!(notices[2].contains("`grep` 8 times"), "{}", notices[2]);
+    }
+
+    #[test]
+    fn an_answered_question_ends_the_chain() {
+        let mut t = RepeatTracker::default();
+        let q = json!({"question": "Which file?"});
+        for _ in 0..5 {
+            assert!(t.observe_outcome("ask-user", &q, true).is_none());
+        }
+        assert_eq!(t.count(), 0);
+        // Unanswered ones count, and so does any other skill that succeeds.
+        t.observe_outcome("ask-user", &q, false);
+        t.observe_outcome("ask-user", &q, false);
+        assert!(t.observe_outcome("ask-user", &q, false).is_some());
+        let mut t = RepeatTracker::default();
+        t.observe_outcome("read-file", &q, true);
+        t.observe_outcome("read-file", &q, true);
+        assert!(t.observe_outcome("read-file", &q, true).is_some());
+        // A successful ask in between breaks another skill's chain.
+        let mut t = RepeatTracker::default();
+        t.observe_outcome("read-file", &q, true);
+        t.observe_outcome("read-file", &q, true);
+        t.observe_outcome("ask-user", &q, true);
+        assert!(t.observe_outcome("read-file", &q, true).is_none());
         assert_eq!(t.count(), 1);
     }
 

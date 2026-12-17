@@ -275,11 +275,15 @@ Invocation (JSON-fenced form preferred — the arguments contain newlines):
     ```
 
 Behaviour:
-- `old` must match the file **exactly once**, byte for byte (indentation and
-  newlines included). `read-file` first — its line-numbered output tells you
-  the exact text.
+- `old` must match the file **exactly once**, character for character
+  (indentation and spaces included). `read-file` first — its line-numbered
+  output tells you the exact text.
+- Line endings are matched for you: write `\n` between lines whether the
+  file uses LF or CRLF. The file keeps its own line endings.
 - 0 matches or more than 1 match is an error; include more surrounding lines
   in `old` to make it unique.
+- Optional `"replace_all": true` replaces every occurrence of `old` instead
+  (renaming a variable through a file).
 - The result shows the changed region with line numbers so you can verify it.
 "#;
 
@@ -1057,6 +1061,7 @@ impl Skill for EditFile {
     fn positional_args(&self) -> Vec<String> {
         vec!["path".into(), "old".into(), "new".into()]
     }
+    fn optional_args(&self) -> Vec<String> { vec!["replace_all".into()] }
 
     async fn run(&self, args: Value, ctx: SkillContext) -> SkillOutcome {
         let root = call_root(Some(&self.root), &ctx);
@@ -1092,27 +1097,54 @@ impl Skill for EditFile {
             }
         };
 
-        // Literal, non-overlapping match count. Exactly one, or the model
-        // gets a specific reason: 0 means the file moved under it, >1 means
-        // the anchor is ambiguous.
-        let count = text.match_indices(&old).count();
-        match count {
+        // Literal, non-overlapping matches, with every line break read as
+        // LF on both sides: a model writes `\n` whatever the file uses, and
+        // against a CRLF file that never matched — it was then told the
+        // file "may have changed", which sent it to read the file again.
+        // Exactly one match, or the model gets a specific reason: 0 means
+        // the text is not there, >1 means the anchor is ambiguous.
+        let replace_all = crate::control::flag_arg(args.get("replace_all"));
+        let (plain, dropped) = lf_normalised(&text);
+        let old_lf = old.replace("\r\n", "\n");
+        let new_lf = new.replace("\r\n", "\n");
+        let hits: Vec<usize> = plain.match_indices(&old_lf).map(|(i, _)| i).collect();
+        match hits.len() {
             0 => {
                 return err(
                     "old text not found — the file may have changed since you read it; \
                      read it again and copy the exact text (whitespace included)",
                 )
             }
-            n if n > 1 => {
+            n if n > 1 && !replace_all => {
                 return err(&format!(
-                    "old text matches {n} times — include more surrounding lines to make it unique"
+                    "old text matches {n} times — include more surrounding lines to make it \
+                     unique, or pass 'replace_all=true' to replace every one"
                 ))
             }
             _ => {}
         }
 
-        let at = text.find(&old).expect("counted one match");
-        let updated = format!("{}{}{}", &text[..at], new, &text[at + old.len()..]);
+        // Rebuild from the file's own bytes, so nothing outside the matches
+        // changes — its line endings included. What goes in takes the line
+        // endings of what it replaces.
+        let mut updated = String::with_capacity(text.len() + new_lf.len());
+        let (mut cursor, mut removed, mut added, mut first) = (0, 0, 0, 0);
+        for (n, &hit) in hits.iter().enumerate() {
+            let start = raw_offset(hit, &dropped);
+            let end = raw_offset(hit + old_lf.len(), &dropped);
+            let insert = if wants_crlf(&text[start..end], &text) {
+                std::borrow::Cow::Owned(new_lf.replace('\n', "\r\n"))
+            } else {
+                std::borrow::Cow::Borrowed(new_lf.as_str())
+            };
+            updated.push_str(&text[cursor..start]);
+            updated.push_str(&insert);
+            cursor = end;
+            if n == 0 {
+                (removed, added, first) = (end - start, insert.len(), start);
+            }
+        }
+        updated.push_str(&text[cursor..]);
         let (stored, bom) = with_script_bom(&resolved, &updated);
         if let Err(e) = fs::write(&resolved, stored.as_bytes()) {
             return err(&format!("write {}: {e}", resolved.display()));
@@ -1121,24 +1153,65 @@ impl Skill for EditFile {
         // Show the changed region with line numbers (three lines of context
         // either side) so the model can verify without another read. The
         // replacement starts on the same line number in the updated file.
-        let before_lines = text[..at].matches('\n').count() + 1;
-        let old_lines = old.matches('\n').count() + 1;
-        let new_lines = new.matches('\n').count() + 1;
+        let before_lines = text[..first].matches('\n').count() + 1;
+        let old_lines = old_lf.matches('\n').count() + 1;
+        let new_lines = new_lf.matches('\n').count() + 1;
         let end_line = before_lines + old_lines.max(new_lines) - 1;
         let from = before_lines.saturating_sub(3).max(1);
         let to = end_line + 3;
+        let what = match hits.len() {
+            1 => format!("replaced {removed} bytes with {added} bytes"),
+            n => format!("replaced all {n} occurrences ({removed} bytes with {added} bytes each)"),
+        };
         SkillOutcome {
             ok: true,
             summary: format!(
-                "replaced {} bytes with {} bytes in {}{}\n{}",
-                old.len(),
-                new.len(),
+                "{what} in {}{}\n{}{}",
                 resolved.display(),
                 if bom { BOM_NOTE } else { "" },
+                if hits.len() > 1 { "the first one:\n" } else { "" },
                 numbered_range(&updated, Some(from), Some(to)),
             ),
         }
     }
+}
+
+/// `text` with every CRLF written as LF, and where the `\r`s were: the
+/// offsets, in the result, of each `\n` that had one in front of it.
+fn lf_normalised(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("\r\n") {
+        out.push_str(&rest[..i]);
+        dropped.push(out.len());
+        rest = &rest[i + 1..];
+    }
+    out.push_str(rest);
+    (out, dropped)
+}
+
+/// The offset in the original text of offset `at` in its [`lf_normalised`]
+/// form. An offset just before a line break maps to just before its `\r`,
+/// so a match that stops at the end of a line leaves the whole CRLF behind.
+fn raw_offset(at: usize, dropped: &[usize]) -> usize {
+    at + dropped.partition_point(|&p| p < at)
+}
+
+/// Whether text replacing `replaced` should be written with CRLF: as most
+/// of `replaced`'s own line breaks are, or, when it has none (or as many of
+/// each), as most of the file's are.
+fn wants_crlf(replaced: &str, file: &str) -> bool {
+    let breaks = |s: &str| {
+        let crlf = s.matches("\r\n").count();
+        (crlf, s.matches('\n').count() - crlf)
+    };
+    let (crlf, lf) = breaks(replaced);
+    if crlf != lf {
+        return crlf > lf;
+    }
+    let (crlf, lf) = breaks(file);
+    crlf > lf
 }
 
 pub struct Glob {
@@ -2006,6 +2079,98 @@ mod tests {
         let absent = e.run(json!({ "path": "ghost.txt", "old": "a", "new": "b" }), ctx()).await;
         assert!(!absent.ok);
         assert!(absent.summary.contains("write-file"), "{}", absent.summary);
+        // The ambiguous anchor names the other way out, and nothing was written.
+        assert!(dup.summary.contains("'replace_all=true'"), "{}", dup.summary);
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\ny\nx\n");
+    }
+
+    /// The sources here are CRLF and a model writes `\n`: a multi-line
+    /// `old` never matched, and the reply blamed a stale read.
+    #[tokio::test]
+    async fn edit_matches_across_line_endings_and_keeps_the_files_own() {
+        let dir = tempdir();
+        let e = EditFile::new(dir.clone());
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+
+        // LF `old` and `new` against a CRLF file: it matches, and what goes
+        // in is CRLF like the rest.
+        std::fs::write(dir.join("crlf.rs"), "fn a() {\r\n    one();\r\n}\r\nfn b() {}\r\n").unwrap();
+        let out = e
+            .run(
+                json!({ "path": "crlf.rs", "old": "fn a() {\n    one();\n}", "new": "fn a() {\n    one();\n    two();\n}" }),
+                ctx(),
+            )
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("crlf.rs"), "fn a() {\r\n    one();\r\n    two();\r\n}\r\nfn b() {}\r\n");
+        assert!(out.summary.contains("    3\t    two();"), "{}", out.summary);
+
+        // A one-line `old` has no line break of its own to copy, so a
+        // multi-line `new` takes the file's.
+        let out = e.run(json!({ "path": "crlf.rs", "old": "fn b() {}", "new": "fn b() {\n}" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(read("crlf.rs").ends_with("}\r\nfn b() {\r\n}\r\n"), "{:?}", read("crlf.rs"));
+
+        // CRLF `old` (copied from somewhere else) against an LF file.
+        std::fs::write(dir.join("lf.rs"), "a\nb\nc\n").unwrap();
+        let out = e.run(json!({ "path": "lf.rs", "old": "a\r\nb", "new": "A\r\nB" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("lf.rs"), "A\nB\nc\n");
+
+        // A file with both: only the matched lines change, and each
+        // replacement follows the lines it replaces.
+        std::fs::write(dir.join("mixed.txt"), "one\r\ntwo\r\nthree\nfour\nfive\r\n").unwrap();
+        let out = e.run(json!({ "path": "mixed.txt", "old": "three\nfour\n", "new": "3\n4\n" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("mixed.txt"), "one\r\ntwo\r\n3\n4\nfive\r\n");
+        let out = e.run(json!({ "path": "mixed.txt", "old": "one\ntwo\n", "new": "1\n2\n" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("mixed.txt"), "1\r\n2\r\n3\n4\nfive\r\n");
+
+        // A match that stops at the end of a line leaves its CRLF whole,
+        // and one that starts with the line break takes the `\r` with it.
+        std::fs::write(dir.join("ends.txt"), "héllo\r\nwörld\r\n").unwrap();
+        let out = e.run(json!({ "path": "ends.txt", "old": "héllo", "new": "hi" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("ends.txt"), "hi\r\nwörld\r\n");
+        let out = e.run(json!({ "path": "ends.txt", "old": "\nwörld", "new": "" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("ends.txt"), "hi\r\n");
+    }
+
+    #[tokio::test]
+    async fn edit_replace_all_replaces_every_occurrence() {
+        let dir = tempdir();
+        let e = EditFile::new(dir.clone());
+        std::fs::write(dir.join("f.rs"), "let old_name = 1;\r\nuse(old_name);\r\nold_name\r\n").unwrap();
+        let out = e
+            .run(json!({ "path": "f.rs", "old": "old_name", "new": "new_name", "replace_all": "true" }), ctx())
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.rs")).unwrap(),
+            "let new_name = 1;\r\nuse(new_name);\r\nnew_name\r\n"
+        );
+        assert!(out.summary.starts_with("replaced all 3 occurrences (8 bytes with 8 bytes each)"), "{}", out.summary);
+        // One occurrence reads as an ordinary edit.
+        let out = e.run(json!({ "path": "f.rs", "old": "use(", "new": "call(", "replace_all": true }), ctx()).await;
+        assert!(out.summary.starts_with("replaced 4 bytes with 5 bytes"), "{}", out.summary);
+        // Still an error when the text is not there.
+        let out = e.run(json!({ "path": "f.rs", "old": "absent", "new": "x", "replace_all": true }), ctx()).await;
+        assert!(!out.ok && out.summary.contains("not found"), "{}", out.summary);
+    }
+
+    #[test]
+    fn lf_offsets_map_back_to_the_original() {
+        let (plain, dropped) = lf_normalised("a\r\nbc\nd\r\n\r\ne");
+        assert_eq!(plain, "a\nbc\nd\n\ne");
+        assert_eq!(dropped, vec![1, 6, 7]);
+        // Before a break that had a `\r`: before the `\r`. After it: after the `\n`.
+        assert_eq!(raw_offset(1, &dropped), 1);
+        assert_eq!(raw_offset(2, &dropped), 3);
+        assert_eq!(raw_offset(5, &dropped), 6);
+        assert_eq!(raw_offset(plain.len(), &dropped), "a\r\nbc\nd\r\n\r\ne".len());
+        assert_eq!(lf_normalised("no breaks"), ("no breaks".to_string(), vec![]));
     }
 
     #[tokio::test]

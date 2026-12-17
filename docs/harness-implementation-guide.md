@@ -837,7 +837,7 @@ nothing changes there.
 to the skill's own `timeout()` so a call can never outlive the wrapper that
 would kill it; the default stays 30 s.
 
-### 6.4 `dsh-repeat-tool-reminder` — the loop guard — **done** (Wave 1 → Wave 3: `agents::guard` + the `RepeatReminder` policy; `ChatHub::repeat` holds one policy instance per session and `ChatHub::observe` is the manual path for calls that skip the pipeline; one notice wording for every skill)
+### 6.4 `dsh-repeat-tool-reminder` — the loop guard — **done** (Wave 1 → Wave 3: `agents::guard` + the `RepeatReminder` policy; `ChatHub::repeat` holds one policy instance per session and `ChatHub::observe` is the manual path for calls that skip the pipeline; since 2026-12-17 the notices at 5 and 8 use dsh's firmer "Do not call this tool with these exact arguments again" wording, and a successful call to a `guard::RESTART_AFTER` skill (`ask-user`) clears the chain without counting — dsh's `restartCountAfter`; the harness controls never reach the tracker, which is dsh's `exclude`. See [dsh-0.3-port-plan.md](dsh-0.3-port-plan.md) item 1.5)
 
 **Mechanism.** Per-agent chain `{key, count}` where `key =
 JSON.stringify([toolName, canonicalArgs])` with **deep key-sorted** args.
