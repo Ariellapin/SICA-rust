@@ -392,6 +392,31 @@ pub fn continue_prompt(v: &Verdict, finish_reason: &str, attempt: u8) -> String 
     )
 }
 
+/// What an abnormal stop continues on when the check itself could not run.
+///
+/// A failed check used to end the turn with a WARN line, so the session
+/// went idle mid-task — exactly the silent stop this module exists to
+/// remove. `sessions/133` and `136` stopped at the hop limit that way, every
+/// check refused by the server. A harness cut is never the model choosing
+/// to stop, so the safe reading is "unfinished": the continuation tells the
+/// model to say so and stop if the work is in fact done, and
+/// [`Spent`]'s budget bounds it like any other. Never recorded as a
+/// `TurnVerdict` — nothing judged it.
+pub fn unchecked(why: &str) -> Verdict {
+    Verdict {
+        reached:   false,
+        reason:    format!(
+            "nothing confirms it is finished — the completion check could not run ({})",
+            one_line(why, MAX_FIELD_LEN)
+        ),
+        next_step: Some(
+            "compare the user's request with the work done so far, and carry on from \
+             the last step that succeeded."
+                .into(),
+        ),
+    }
+}
+
 /// What to do differently next time, by how the previous turn ended. The
 /// hop-limit advice — wider calls — is the wrong one for a reply that ran
 /// out of room: `sessions/92` was told to "work in larger steps" after a
@@ -761,5 +786,20 @@ mod tests {
             Verdict { reached: false, reason: "half the files are unread".into(), next_step: None };
         let p = continue_prompt(&v, "max_tokens", 2);
         assert!(p.contains("Do this next: half the files are unread"));
+    }
+
+    /// `sessions/136`: the check failed on every hop-limit stop and the
+    /// session went idle. A failed check now continues on a verdict that
+    /// says why, and the prompt still tells the model it hit the limit.
+    #[test]
+    fn a_check_that_could_not_run_still_continues_a_cut_turn() {
+        let v = unchecked("request failed: HTTP 500: Conflicting thinking settings\n…");
+        assert!(!v.reached);
+        assert!(v.reason.contains("could not run (request failed: HTTP 500"), "{}", v.reason);
+        assert!(!v.reason.contains('\n'));
+        let p = continue_prompt(&v, "hop-limit", 1);
+        assert!(p.contains("cut short by the harness (hop-limit)"));
+        assert!(p.contains("carry on from the last step that succeeded"));
+        assert!(p.contains("If the request is in fact already satisfied, say so and stop."));
     }
 }

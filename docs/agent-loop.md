@@ -265,9 +265,16 @@ as `EventKind::TurnVerdict` and surfaced as a `LogLine`. The judge call
 runs with thinking off (`LlmClient::thinking = false`): a reasoning model
 given the check's small completion cap otherwise spends all of it inside
 `<think>` and never reaches the JSON, which is how session 85's hop-limit
-stop went unaudited. A check that fails — timeout, request error, empty
-reply, no `reached` in the reply — is a WARN `LogLine` naming why, with
-`continue` as the recovery; it never blocks the turn's end.
+stop went unaudited. The client also sends `reasoning_effort: "off"` when
+a template served with a default effort refuses thinking off on its own
+("Conflicting thinking settings"): before that, every check against such
+a llama.cpp server failed and sessions 133 and 136 went idle at the hop
+limit. A check that fails anyway — timeout, request error, empty reply, no
+`reached` in the reply — after an abnormal stop continues on
+`verdict::unchecked` ("nothing confirms it is finished"), counted against
+the same budget and recorded as no `TurnVerdict`; after a continuation the
+model ended itself it is a WARN `LogLine` naming why, with `continue` as
+the recovery. It never blocks the turn's end.
 
 When `reached` is false and budget remains, the harness opens one more
 turn carrying `verdict::continue_prompt` under

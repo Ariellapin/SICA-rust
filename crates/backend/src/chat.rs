@@ -3930,15 +3930,21 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 // No human turn behind this one means nothing to check
                 // against; the verdict would be auditing the machine's own
                 // prompt. A failed check (no connection, timeout, no
-                // verdict in the reply) ends the turn as it would have
-                // ended anyway — but says so, because an idle session with
-                // no line explaining the stop is the failure this check
-                // exists to remove.
+                // verdict in the reply) after a harness cut still continues
+                // (`verdict::unchecked`): going idle mid-task is the failure
+                // this check exists to remove. After a continuation the
+                // model ended itself, a failed check ends the turn — but
+                // says so.
+                let mut judged = true;
                 let v = if objective.is_empty() {
                     None
                 } else {
                     match verdict::check(&client, &objective, finish, &digest).await {
                         Ok(v) => Some(v),
+                        Err(why) if verdict::abnormal(finish) => {
+                            judged = false;
+                            Some(verdict::unchecked(&why))
+                        }
                         Err(why) => {
                             event_sink.emit(Event::LogLine {
                                 level:   "WARN".into(),
@@ -3952,13 +3958,15 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     }
                 };
                 if let Some(v) = v {
-                    append_event(&sessions_map, session_id, EventKind::TurnVerdict {
-                        turn_id:   outer_turn,
-                        reached:   v.reached,
-                        reason:    v.reason.clone(),
-                        next_step: v.next_step.clone(),
-                    })
-                    .await;
+                    if judged {
+                        append_event(&sessions_map, session_id, EventKind::TurnVerdict {
+                            turn_id:   outer_turn,
+                            reached:   v.reached,
+                            reason:    v.reason.clone(),
+                            next_step: v.next_step.clone(),
+                        })
+                        .await;
+                    }
                     let spent = control.auto_continues(session_id).await;
                     let budget_left = spent.budget_left();
                     let (level, message) = if v.reached {

@@ -340,7 +340,7 @@ impl LlmClient {
             return serve_replay(script, tx, cancel).await;
         }
         let url = format!("{}/v1/chat/completions", self.base_url.trim_end_matches('/'));
-        let body = ChatRequest {
+        let mut body = ChatRequest {
             model: self.model.clone(),
             messages,
             stream: true,
@@ -352,46 +352,56 @@ impl LlmClient {
             stream_options: Some(serde_json::json!({ "include_usage": true })),
         };
 
-        // POST itself is racy against cancellation: if Esc fires before the
-        // server starts streaming, bail without consuming the body.
-        let send_fut = self.auth(self.http.post(url).json(&body)).send();
-        let resp = match &cancel {
-            Some(tok) => tokio::select! {
-                biased;
-                _ = tok.cancelled() => return Ok(()),
-                r = send_fut => r?,
-            },
-            None => send_fut.await?,
-        };
-        // A `Retry-After` on a 429/503 is the server saying when to come
-        // back; it rides the error as context so `retry::retry_after` can
-        // read it without the header leaving this function.
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        // An error status keeps the `reqwest` error (its status code is
-        // what `retry::classify` keys on) and carries an excerpt of the
-        // body as context. The body is the only place a provider says
-        // *why* a 400 happened — and "the prompt did not fit the context"
-        // is the one 400 the loop can recover from, by compacting.
-        let resp = match resp.error_for_status_ref() {
-            Ok(_) => resp,
-            Err(e) => {
-                let code = e.status().map(|s| s.as_u16()).unwrap_or(0);
-                let body = resp.text().await.unwrap_or_default();
-                let excerpt = body_excerpt(&body);
-                let mut err = anyhow::Error::from(e);
-                err = if excerpt.is_empty() {
-                    err.context(format!("HTTP {code}"))
-                } else {
-                    err.context(format!("HTTP {code}: {excerpt}"))
-                };
-                if let Some(secs) = retry_after {
-                    err = err.context(format!("retry-after={secs}"));
+        let resp = loop {
+            // POST itself is racy against cancellation: if Esc fires before the
+            // server starts streaming, bail without consuming the body.
+            let send_fut = self.auth(self.http.post(&url).json(&body)).send();
+            let resp = match &cancel {
+                Some(tok) => tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Ok(()),
+                    r = send_fut => r?,
+                },
+                None => send_fut.await?,
+            };
+            // A `Retry-After` on a 429/503 is the server saying when to come
+            // back; it rides the error as context so `retry::retry_after` can
+            // read it without the header leaving this function.
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            // An error status keeps the `reqwest` error (its status code is
+            // what `retry::classify` keys on) and carries an excerpt of the
+            // body as context. The body is the only place a provider says
+            // *why* a 400 happened — and "the prompt did not fit the context"
+            // is the one 400 the loop can recover from, by compacting.
+            match resp.error_for_status_ref() {
+                Ok(_) => break resp,
+                Err(e) => {
+                    let code = e.status().map(|s| s.as_u16()).unwrap_or(0);
+                    let body_text = resp.text().await.unwrap_or_default();
+                    // Thinking off, refused because the server's template
+                    // defaults to a reasoning effort: ask once more with the
+                    // effort off too. Not sent up front — a template that
+                    // knows no `off` effort may refuse the field itself.
+                    if let Some(kwargs) = effort_off_kwargs(&body.chat_template_kwargs, &body_text) {
+                        body.chat_template_kwargs = Some(kwargs);
+                        continue;
+                    }
+                    let excerpt = body_excerpt(&body_text);
+                    let mut err = anyhow::Error::from(e);
+                    err = if excerpt.is_empty() {
+                        err.context(format!("HTTP {code}"))
+                    } else {
+                        err.context(format!("HTTP {code}: {excerpt}"))
+                    };
+                    if let Some(secs) = retry_after {
+                        err = err.context(format!("retry-after={secs}"));
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
@@ -423,6 +433,27 @@ impl LlmClient {
         }
         Ok(())
     }
+}
+
+/// The template kwargs to retry a thinking-off request with, when the
+/// server refused it for a reasoning effort that contradicts
+/// `enable_thinking=false`. Qwen templates served with
+/// `reasoning_effort=high` as a default raise "Conflicting thinking
+/// settings: enable_thinking=false with reasoning_effort=high" — on every
+/// completion check and every thinking-off step. `None` when the request
+/// had thinking on, already carried an effort, or failed for another
+/// reason.
+fn effort_off_kwargs(sent: &Option<serde_json::Value>, error_body: &str) -> Option<serde_json::Value> {
+    let sent = sent.as_ref()?;
+    if sent.get("enable_thinking") != Some(&serde_json::Value::Bool(false))
+        || sent.get("reasoning_effort").is_some()
+        || !(error_body.contains("enable_thinking") && error_body.contains("reasoning_effort"))
+    {
+        return None;
+    }
+    let mut kwargs = sent.clone();
+    kwargs["reasoning_effort"] = serde_json::Value::String("off".into());
+    Some(kwargs)
 }
 
 /// Serve one scripted call (guide §14.1). Deliberately mirrors the HTTP

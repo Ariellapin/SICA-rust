@@ -393,6 +393,56 @@ mod tests {
         assert_eq!(v["stream_options"]["include_usage"], true);
     }
 
+    /// A Qwen chat template served with `reasoning_effort=high` as a
+    /// default refuses `enable_thinking=false` on its own — llama.cpp
+    /// answered every thinking-off request with this 500, so the
+    /// completion check never ran (`sessions/133`, `sessions/134`). The
+    /// client turns the effort off too and asks once more.
+    #[tokio::test]
+    async fn thinking_off_retries_with_reasoning_effort_off_when_the_template_conflicts() {
+        let conflict = r#"{"error":{"code":500,"message":"Jinja Exception: Conflicting thinking settings: enable_thinking=false with reasoning_effort=high.","type":"server_error"}}"#;
+        // Popped from the back: the 500 first, then the answer.
+        let server = MockServer::start(vec![
+            Behaviour::ok("verdict"),
+            Behaviour::ServerError { status: 500, body: conflict.into() },
+        ])
+        .await
+        .unwrap();
+        let mut client = LlmClient::new(&server.base_url, "mock", None);
+        client.thinking = false;
+
+        let (res, chunks) = collect(&client).await;
+        assert!(res.is_ok(), "{res:?}");
+        let text: String = chunks.iter().map(|c| c.delta_content.as_str()).collect();
+        assert_eq!(text, "verdict");
+        let reqs = server.requests().await;
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        let first: serde_json::Value = serde_json::from_str(&reqs[0].1).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&reqs[1].1).unwrap();
+        assert_eq!(first["chat_template_kwargs"], serde_json::json!({ "enable_thinking": false }));
+        assert_eq!(
+            second["chat_template_kwargs"],
+            serde_json::json!({ "enable_thinking": false, "reasoning_effort": "off" })
+        );
+    }
+
+    /// Only that conflict is retried: any other failure of a thinking-off
+    /// request is the caller's to classify, after one request.
+    #[tokio::test]
+    async fn thinking_off_does_not_retry_an_unrelated_error() {
+        let server = MockServer::start(vec![
+            Behaviour::ok("never"),
+            Behaviour::ServerError { status: 500, body: r#"{"error":"boom"}"#.into() },
+        ])
+        .await
+        .unwrap();
+        let mut client = LlmClient::new(&server.base_url, "mock", None);
+        client.thinking = false;
+        let (res, _) = collect(&client).await;
+        assert!(res.is_err());
+        assert_eq!(server.request_count().await, 1);
+    }
+
     #[tokio::test]
     async fn a_native_tool_call_arrives_as_a_tool_delta() {
         let server = MockServer::start(vec![Behaviour::ToolCall {
