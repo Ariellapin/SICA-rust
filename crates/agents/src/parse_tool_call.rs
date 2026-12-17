@@ -215,7 +215,14 @@ fn extract_function_body(text: &str, arity: &impl Fn(&str) -> Option<usize>) -> 
             continue;
         };
         let body = rest[..close].trim();
-        if body.is_empty() || body.contains("<function=") || body.starts_with("<parameter=") {
+        // Parameter markup is never an argument: a tag [`xml_params`] could
+        // not read stays a rejected attempt, so the model is told about the
+        // syntax rather than handed a result for `<parameter…>` as a path.
+        if body.is_empty()
+            || body.contains("<function=")
+            || body.starts_with("<parameter")
+            || body.contains("</parameter>")
+        {
             continue;
         }
         let line = format!("{skill} {body}");
@@ -565,20 +572,32 @@ fn extract_xml_params(text: &str) -> Option<ToolCall> {
 }
 
 /// The `<parameter=key>value</parameter>` blocks at the start of `body`.
+///
+/// A tag that carries a quoted value and no name, with nothing between it
+/// and its close, is that value as a positional argument (key `""`, which
+/// the registry hands to the first positional still unbound):
+///
+/// ```text
+/// <function=glob>
+/// <parameter='*.txt'>
+/// </parameter>
+/// ```
+///
+/// `sessions/129` wrote `glob` that way twice and `read-file` three times,
+/// the last with no `=` (`<parameter'skills/glob.md'>`). The first ran
+/// `glob` with an empty pattern; the second reached `read-file` with the
+/// markup itself as the path. Five hops went before the model gave up the
+/// shape, and the turn ran out of hops.
 fn xml_params(body: &str) -> Vec<(String, String)> {
-    const OPEN: &str = "<parameter=";
     const CLOSE: &str = "</parameter>";
     let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let Some(after) = rest.trim_start().strip_prefix(OPEN) else { break };
-        let Some(gt) = after.find('>') else { break };
-        let key = after[..gt].trim().to_string();
-        let value_on = &after[gt + 1..];
+        let Some((head, value_on)) = parameter_open(rest.trim_start()) else { break };
         let (value, next) = match value_on.find(CLOSE) {
             Some(end) => (&value_on[..end], &value_on[end + CLOSE.len()..]),
             None => {
-                let end = [OPEN, "</function>", "</tool_call>"]
+                let end = ["<parameter=", "<parameter'", "<parameter\"", "</function>", "</tool_call>"]
                     .iter()
                     .filter_map(|tag| value_on.find(tag))
                     .min()
@@ -586,13 +605,70 @@ fn xml_params(body: &str) -> Vec<(String, String)> {
                 (&value_on[..end], &value_on[end..])
             }
         };
-        if key.is_empty() {
-            break;
-        }
-        out.push((key, strip_template_breaks(value)));
+        let value = strip_template_breaks(value);
+        let unquoted = unquote(head);
+        let pair = if value.trim().is_empty() {
+            // The value went into the tag: `<parameter='*.txt'>`. A bare
+            // name with nothing after it stays a (blank) named argument.
+            match unquoted {
+                "" => None,
+                u if u.len() < head.len() || !is_arg_name(head) => Some((String::new(), u.to_string())),
+                u => Some((u.to_string(), value)),
+            }
+        } else {
+            // `<parameter>value</parameter>`: no name, so a positional.
+            Some((unquoted.to_string(), value))
+        };
+        let Some(pair) = pair else { break };
+        out.push(pair);
         rest = next;
     }
     out
+}
+
+/// A `<parameter…>` opener at the start of `s`: `<parameter=key>`, and the
+/// slips seen beside it — `<parameter='value'>`, `<parameter'value'>`,
+/// `<parameter "value">`, `<parameter>`. Returns what the tag holds (quotes
+/// kept, so the caller can tell a value from a name) and the text after its
+/// `>`. A quoted head ends at its closing quote, so a `>` inside it (a
+/// PowerShell redirect, `-gt`) does not end the tag.
+fn parameter_open(s: &str) -> Option<(&str, &str)> {
+    let after = s.strip_prefix("<parameter")?;
+    let first = after.chars().next()?;
+    if first == '>' {
+        return Some(("", &after[1..]));
+    }
+    if !(first == '=' || first == '\'' || first == '"' || first.is_whitespace()) {
+        return None;
+    }
+    let head_on = after.strip_prefix('=').unwrap_or(after).trim_start();
+    let head_on = head_on.strip_prefix('=').unwrap_or(head_on).trim_start();
+    if let Some(q) = head_on.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        // The first closing quote straight before the tag's `>`.
+        let mut from = 1;
+        while let Some(i) = head_on[from..].find(q) {
+            let close = from + i;
+            let tail = head_on[close + 1..].trim_start_matches([' ', '\t']);
+            if let Some(r) = tail.strip_prefix('>') {
+                return Some((&head_on[..=close], r));
+            }
+            from = close + 1;
+        }
+        return None;
+    }
+    let gt = head_on.find('>')?;
+    Some((head_on[..gt].trim(), &head_on[gt + 1..]))
+}
+
+/// `s` less one pair of matching outer quotes, if it has them.
+fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    for q in ['\'', '"'] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
 }
 
 /// `value` less one line break at each end — the ones the template writes
@@ -1723,7 +1799,7 @@ mod tests {
     /// The registry's arities for the skills these tests name.
     fn arity(name: &str) -> Option<usize> {
         match name {
-            "run-cli" | "run-pwsh" | "read-file" | "subagent" => Some(1),
+            "run-cli" | "run-pwsh" | "read-file" | "subagent" | "glob" => Some(1),
             "write-file" => Some(2),
             "edit-file" => Some(3),
             "job-list" => Some(0),
@@ -1844,6 +1920,64 @@ mod tests {
         let s = "<function=read-file>\n<parameter=path>\na.md\n</function>";
         let tc = extract_for(s, arity).unwrap();
         assert_eq!(tc.named, vec![("path".to_string(), "a.md".to_string())]);
+    }
+
+    /// `sessions/129`: the value written inside the tag, with no name —
+    /// `glob` ran with an empty pattern twice, then `read-file` got the
+    /// markup itself as its path three times (ticket `478cbcf78282`), and
+    /// the turn ran out of hops. The replies below are the session's own.
+    #[test]
+    fn a_value_written_inside_the_parameter_tag_is_the_argument() {
+        let positional = |v: &str| vec![(String::new(), v.to_string())];
+        let s = "I'll start by exploring the working directory and reading the pose files to understand their structure.\n\n<tool_call>\n<function=glob>\n<parameter='*.txt'>\n</parameter>\n</function>\n</tool_call>";
+        let tc = extract_for(s, arity).unwrap();
+        assert_eq!(tc.skill, "glob");
+        assert_eq!(tc.named, positional("*.txt"));
+        assert_eq!(tc.raw_args, vec!["*.txt".to_string()]);
+
+        let s = "Let me check the glob skill's contract to get the invocation right.\n\n<tool_call>\n<function=read-file>\n<parameter'skills/glob.md'>\n</parameter>\n</function>\n</tool_call>";
+        let tc = extract_for(s, arity).unwrap();
+        assert_eq!(tc.skill, "read-file");
+        assert_eq!(tc.named, positional("skills/glob.md"));
+
+        // Double quotes, a space before the value, no closing tag.
+        let tc = extract_for("<function=read-file>\n<parameter \"a b.md\">\n</function>", arity).unwrap();
+        assert_eq!(tc.named, positional("a b.md"));
+        // No name at all: the body is the value.
+        let tc = extract_for("<function=read-file>\n<parameter>\na.md\n</parameter>\n</function>", arity).unwrap();
+        assert_eq!(tc.named, positional("a.md"));
+        // A quoted *name* with a value after it is still a name.
+        let tc = extract_for("<function=read-file>\n<parameter='path'>\na.md\n</parameter>\n</function>", arity).unwrap();
+        assert_eq!(tc.named, vec![("path".to_string(), "a.md".to_string())]);
+    }
+
+    /// The same slip with a PowerShell command: a `>` or a quote inside the
+    /// quoted value does not end the tag early, and the command arrives as
+    /// written.
+    #[test]
+    fn a_pwsh_command_inside_the_parameter_tag_arrives_whole() {
+        let cmd = r#"Get-ChildItem *.txt | Where-Object { $_.Length -gt 0 } | ForEach-Object { "$($_.Name): ok" } > out.txt"#;
+        let s = format!("<tool_call>\n<function=run-pwsh>\n<parameter='{cmd}'>\n</parameter>\n</function>\n</tool_call>");
+        let tc = extract_for(&s, arity).unwrap();
+        assert_eq!(tc.skill, "run-pwsh");
+        assert_eq!(tc.raw_args, vec![cmd.to_string()]);
+
+        let cmd = "(Get-Content 'a.txt' | Measure-Object -Line).Lines";
+        let s = format!("<function=run-pwsh>\n<parameter=\"{cmd}\">\n</parameter>\n</function>");
+        let tc = extract_for(&s, arity).unwrap();
+        assert_eq!(tc.raw_args, vec![cmd.to_string()]);
+    }
+
+    /// Parameter markup the parser cannot read is never handed to a skill
+    /// as its argument: before, `read-file` took the whole
+    /// `<parameter…>…</parameter>` block as its path and the model got an
+    /// OS error it could not connect to its syntax.
+    #[test]
+    fn unreadable_parameter_markup_is_never_an_argument() {
+        let s = "<tool_call>\n<function=read-file>\n<parameterpath>skills/glob.md</parameter>\n</function>\n</tool_call>";
+        if let Some(tc) = extract_for(s, arity) {
+            assert!(tc.raw_args.iter().all(|a| !a.contains("parameter")), "{:?}", tc.raw_args);
+        }
     }
 
     /// `sessions/94`: the wrapped call with no expectation, twice — the
