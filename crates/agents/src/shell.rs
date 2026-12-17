@@ -245,6 +245,47 @@ pub fn failure_hint(shell: Shell, command: &str, stderr: &str) -> Option<String>
         .then(|| unclosed_quote_hint(command))
 }
 
+/// What to say when PowerShell exits 1 and writes nothing to stderr.
+/// `powershell -Command` exits 1 whenever its *last* statement did not
+/// succeed, and there are two common ways for that to be silent: a lookup
+/// under `-ErrorAction SilentlyContinue` that found nothing, and a native
+/// program that exited non-zero (`findstr` with no match — its own code is
+/// not passed through, `cmd /c exit 5` comes back as 1). Ticket
+/// 3cd7dbdb2a59 was a version probe ending in
+/// `Get-Command lmstudio,liteparse -ErrorAction SilentlyContinue`: every
+/// answer was in stdout, and the bare `exit=1` was filed as a failure.
+///
+/// `None` for a command that holds its own `exit` (the 1 is deliberate) and
+/// for one long enough to run from a file, whose exit code follows `exit`
+/// and uncaught errors only (see [`run_file_line`]).
+pub fn silent_exit_hint(shell: Shell, command: &str, code: i32, stderr: &str) -> Option<&'static str> {
+    if shell != Shell::PowerShell || code != 1 || !stderr.trim().is_empty() {
+        return None;
+    }
+    if command.encode_utf16().count() > PWSH_INLINE_MAX || has_exit_statement(command) {
+        return None;
+    }
+    Some(
+        "exit=1 with nothing on stderr means only that the command's last statement did not \
+         succeed — most often a lookup under `-ErrorAction SilentlyContinue` that found \
+         nothing, or a program that exited non-zero (PowerShell reports any non-zero code \
+         as 1). Nothing else went wrong: the stdout above is everything it printed, so read \
+         it as the answer. For a program's real exit code, end the command with \
+         `; $LASTEXITCODE`.",
+    )
+}
+
+/// Whether `command` has an `exit` statement of its own.
+fn has_exit_statement(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.match_indices("exit").any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + 4..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '-')
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    })
+}
+
 /// What to say about a PowerShell string that never ends (ticket
 /// ca17dda1e14c: a `'` typed where a `)` belonged, 190 characters into a
 /// one-liner, reported as a bare "The string is missing the terminator").
@@ -642,6 +683,30 @@ mod tests {
         assert!(m.contains("'background=true'"), "{m}");
         let m = timeout_message(Duration::from_secs(120), Duration::from_secs(120));
         assert!(!m.contains("timeout_secs") && m.contains("'background=true'"), "{m}");
+    }
+
+    /// 3cd7dbdb2a59: PowerShell's silent exit 1 is explained, and only that.
+    #[test]
+    fn a_silent_exit_1_is_explained() {
+        let ps = Shell::PowerShell;
+        let probe = "ollama --version; cargo --version; Get-Command lmstudio,liteparse -ErrorAction SilentlyContinue";
+        let hint = silent_exit_hint(ps, probe, 1, "  \r\n").expect("a hint");
+        assert!(hint.contains("SilentlyContinue") && hint.contains("$LASTEXITCODE"), "{hint}");
+        // Something on stderr, another code, another shell: not this case.
+        assert_eq!(silent_exit_hint(ps, probe, 1, "Get-Command : not found"), None);
+        assert_eq!(silent_exit_hint(ps, probe, 2, ""), None);
+        assert_eq!(silent_exit_hint(Shell::Cmd, "findstr x a.txt", 1, ""), None);
+        // A deliberate `exit 1`, in any case and position.
+        for cmd in ["if (-not $ok) { exit 1 }", "Write-Output x; EXIT", "exit(1)"] {
+            assert_eq!(silent_exit_hint(ps, cmd, 1, ""), None, "{cmd}");
+        }
+        // Words that only contain "exit" are not an exit statement.
+        for cmd in ["cmd /c $LASTEXITCODE", "Get-Item exited.txt", "Test-Exit -Path x", "$exit = 1"] {
+            assert!(silent_exit_hint(ps, cmd, 1, "").is_some(), "{cmd}");
+        }
+        // Run from a file, the exit code means something else.
+        let long = format!("Write-Output '{}'", "x".repeat(PWSH_INLINE_MAX));
+        assert_eq!(silent_exit_hint(ps, &long, 1, ""), None);
     }
 
     #[test]

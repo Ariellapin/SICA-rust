@@ -73,6 +73,13 @@ pub fn is_caller_error(t: &Trigger) -> bool {
     if matches!(skill, "run-cli" | "run-pwsh") && t.message.contains("\n--- hint ---\n") {
         return true;
     }
+    // `web-search` with no `sica-settings/web.toml`: the integration is
+    // opt-in and absent by default, and the result already tells the model
+    // to pass the setup step to the user (ticket e3f58b140117). A file that
+    // is there but malformed or unreadable is still filed.
+    if skill == "web-search" && lower.starts_with("web-search is not configured: no config file") {
+        return true;
+    }
     let not_found = lower.starts_with("no such file")
         || lower.contains("(os error 2)")
         || lower.contains("cannot find the file");
@@ -303,6 +310,16 @@ mod tests {
             ),
             // f7ec053282d8: a timeout that names the ways out.
             ("run-pwsh", "timeout after 30s\n--- hint ---\nthe command was stopped"),
+            // 3cd7dbdb2a59: PowerShell's silent exit 1, explained.
+            (
+                "run-pwsh",
+                "exit=1\n--- stdout ---\ncargo 1.95.0\n\n--- stderr ---\n\n--- hint ---\nexit=1 with nothing on stderr",
+            ),
+            // e3f58b140117: an opt-in integration nobody set up.
+            (
+                "web-search",
+                "web-search is not configured: no config file\nCreate C:\\x\\sica-settings\\web.toml with:",
+            ),
         ] {
             let m = format!("agents::tool::{skill}");
             assert!(is_caller_error(&t(&m, msg, tb)), "{skill}: {msg}");
@@ -320,6 +337,12 @@ mod tests {
         assert!(!is_caller_error(&t(
             "agents::tool::run-cli",
             "exit=1\n--- stderr ---\nboom\n--- note ---\nran in PowerShell",
+            tb
+        )));
+        // A web.toml that is there but broken is worth a ticket.
+        assert!(!is_caller_error(&t(
+            "agents::tool::web-search",
+            "web-search is not configured: C:\\x\\web.toml is malformed: expected `=`",
             tb
         )));
         // Not a tool trigger at all.

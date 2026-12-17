@@ -507,13 +507,19 @@ async fn run_shell(
     let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let ok = output.status.success();
     // Matched against the whole stream, before the cap can cut it.
-    let hint = (!ok).then(|| shell::failure_hint(run.shell, run.command, &stderr)).flatten();
+    let code = output.status.code().unwrap_or(-1);
+    let hint = (!ok)
+        .then(|| {
+            shell::failure_hint(run.shell, run.command, &stderr).or_else(|| {
+                shell::silent_exit_hint(run.shell, run.command, code, &stderr).map(str::to_string)
+            })
+        })
+        .flatten();
     // Over the cap the stream is kept whole on disk (guide §6.9) and the
     // model gets the head plus a pointer — the same spill seam every other
     // oversized output goes through, instead of the tail being discarded.
     cap_stream(&mut stdout, "stdout", exe, ctx);
     cap_stream(&mut stderr, "stderr", exe, ctx);
-    let code = output.status.code().unwrap_or(-1);
     let mut summary = format!("exit={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
     if let Some(note) = run.note {
         summary.push_str(&format!("\n--- note ---\n{note}"));
@@ -2295,6 +2301,23 @@ mod tests {
             .await;
         assert!(!out.ok);
         assert!(out.summary.contains("--- hint ---") && out.summary.contains("$($i+1)"), "{}", out.summary);
+    }
+
+    /// 3cd7dbdb2a59: a probe whose last lookup finds nothing exits 1 with
+    /// an empty stderr. The result says why, which also keeps it off the
+    /// ticket list.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_pwsh_explains_a_silent_exit_1() {
+        let out = RunPwsh(None)
+            .run(
+                json!({ "command": "Write-Output 'found'; Get-Command sica-no-such-tool -ErrorAction SilentlyContinue" }),
+                ctx(),
+            )
+            .await;
+        assert!(!out.ok);
+        assert!(out.summary.starts_with("exit=1\n--- stdout ---\nfound"), "{}", out.summary);
+        assert!(out.summary.contains("--- hint ---\nexit=1 with nothing on stderr"), "{}", out.summary);
     }
 
     /// f7ec053282d8: a command that runs out of time is told the ways out.
