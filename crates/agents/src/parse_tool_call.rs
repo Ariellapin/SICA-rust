@@ -214,7 +214,15 @@ fn extract_function_body(text: &str, arity: &impl Fn(&str) -> Option<usize>) -> 
         else {
             continue;
         };
-        let body = rest[..close].trim();
+        let mut body = rest[..close].trim();
+        // A closing `</parameter>` with no opener anywhere is a stray from
+        // the template, not markup: `sessions/133` wrote the items on the
+        // line below `<function=todo-write>` and closed them with one.
+        if !body.contains("<parameter") {
+            while let Some(b) = body.strip_suffix("</parameter>") {
+                body = b.trim_end();
+            }
+        }
         // Parameter markup is never an argument: a tag [`xml_params`] could
         // not read stays a rejected attempt, so the model is told about the
         // syntax rather than handed a result for `<parameter…>` as a path.
@@ -605,8 +613,24 @@ fn xml_params(body: &str) -> Vec<(String, String)> {
                 (&value_on[..end], &value_on[end..])
             }
         };
+        let on_tag_line = value.split('\n').next().is_some_and(|l| !l.trim().is_empty());
         let value = strip_template_breaks(value);
         let unquoted = unquote(head);
+        if unquoted.len() < head.len() && !unquoted.is_empty() && on_tag_line {
+            // `<parameter='[…]' > the plan is recorded`: the one-line call
+            // form inside the tag. The quoted head is the argument and the
+            // text after the tag's `>` on its line is the expectation —
+            // the template puts a line break before a real value.
+            out.push((String::new(), unquoted.to_string()));
+            let trailer = value.trim();
+            if trailer.contains('\n') {
+                out.push((String::new(), value));
+            } else {
+                out.push(("expectation".to_string(), trailer.to_string()));
+            }
+            rest = next;
+            continue;
+        }
         let pair = if value.trim().is_empty() {
             // The value went into the tag: `<parameter='*.txt'>`. A bare
             // name with nothing after it stays a (blank) named argument.
@@ -1803,6 +1827,7 @@ mod tests {
             "write-file" => Some(2),
             "edit-file" => Some(3),
             "job-list" => Some(0),
+            "todo-write" => Some(1),
             _ => None,
         }
     }
@@ -1978,6 +2003,43 @@ mod tests {
         if let Some(tc) = extract_for(s, arity) {
             assert!(tc.raw_args.iter().all(|a| !a.contains("parameter")), "{:?}", tc.raw_args);
         }
+    }
+
+    /// `sessions/133`: the one-line call form written inside the tag —
+    /// `<parameter='[…]' > the plan is recorded`. The quoted JSON became
+    /// the argument's *name* and the expectation its value, so `todo-write`
+    /// got "the plan is recorded" as its items. The reply is the session's,
+    /// with the list cut to two items.
+    #[test]
+    fn a_call_line_inside_the_parameter_tag_keeps_its_expectation() {
+        let items = r#"[{"content":"Explore Wildcards dir","status":"in_progress"},{"content":"Run/verify the script","status":"pending"}]"#;
+        let s = format!("<tool_call>\n<function=todo-write>\n<parameter='{items}' > the plan is recorded\n</parameter>\n</function>\n</tool_call>");
+        let tc = extract_for(&s, arity).unwrap();
+        assert_eq!(tc.skill, "todo-write");
+        assert_eq!(tc.named, vec![(String::new(), items.to_string())]);
+        assert_eq!(tc.expectation, "the plan is recorded");
+
+        // A quoted value that looks like a name, still on the tag's line.
+        let tc = extract_for("<function=read-file>\n<parameter='wk' > the notes\n</parameter>\n</function>", arity).unwrap();
+        assert_eq!(tc.named, vec![(String::new(), "wk".to_string())]);
+        assert_eq!(tc.expectation, "the notes");
+    }
+
+    /// `sessions/133`, twice more: the value on the line below the tag
+    /// and a stray `</parameter>` with no opener. The block was skipped as
+    /// parameter markup, and the bare `todo-write` line ran with no
+    /// arguments at all.
+    #[test]
+    fn a_function_body_with_a_stray_parameter_close_is_the_call() {
+        let items = r#"[{"content": "Explore Wildcards dir", "status": "in_progress"}, {"content": "Run/verify the script", "status": "pending"}]"#;
+        let s = format!("<tool_call>\n<function=todo-write>\n{items}\n</parameter>\n</function>\n</tool_call>");
+        let tc = extract_for(&s, arity).unwrap();
+        assert_eq!(tc.skill, "todo-write");
+        assert_eq!(tc.raw_args, vec![items.to_string()]);
+
+        let tc = extract_for("<tool_call>\n<function=read-file>\n'wk.txt' > the notes\n</parameter>\n</function>\n</tool_call>", arity).unwrap();
+        assert_eq!(tc.raw_args, vec!["wk.txt".to_string()]);
+        assert_eq!(tc.expectation, "the notes");
     }
 
     /// `sessions/94`: the wrapped call with no expectation, twice — the
