@@ -2953,9 +2953,12 @@ available: {}  (`/agent off` clears)", names.join(", "))
         tokio::spawn(async move {
             let mut hops: u8 = 0;
             // A reply shaped like a tool call that the parser rejects buys one
-            // `syntax_correction` round per turn, as in the subagent runner;
-            // a second miscall ends the turn as `bad-call`, which the
-            // completion check then reads.
+            // `syntax_correction` round, as in the subagent runner; a second
+            // miscall straight after it ends the turn as `bad-call`, which
+            // the completion check then reads. A call that does parse renews
+            // the round: `sessions/137` spent it on hop 2, made five good
+            // calls, and was ended by one more slip on hop 7 (ticket
+            // b0bac7de2ac0).
             let mut syntax_nudged = false;
             // Nudges spent on the reasoning-only stall in progress, and
             // whether the next request goes out with thinking off (the retry
@@ -3733,6 +3736,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     }
                     break;
                 };
+                syntax_nudged = false;
                 // Resolve once up front only to record the named arguments —
                 // the dispatch below resolves again for the skill handle. A
                 // reloaded transcript needs the real args to draw a body

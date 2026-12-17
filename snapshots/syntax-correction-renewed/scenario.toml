@@ -1,0 +1,2 @@
+description = "a second unreadable call, after calls that did parse, gets its own syntax correction instead of ending the turn as bad-call"
+window = 32768

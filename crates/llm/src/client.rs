@@ -390,6 +390,13 @@ impl LlmClient {
                         body.chat_template_kwargs = Some(kwargs);
                         continue;
                     }
+                    // Images refused by a server that cannot take any: ask
+                    // once more without them, so the model can say so. The
+                    // retry has no image left, so it cannot come back here.
+                    if strip_refused_images(&mut body.messages, &body_text) {
+                        tracing::warn!(code, "the model server refused image input — resending without the images");
+                        continue;
+                    }
                     let excerpt = body_excerpt(&body_text);
                     let mut err = anyhow::Error::from(e);
                     err = if excerpt.is_empty() {
@@ -454,6 +461,64 @@ fn effort_off_kwargs(sent: &Option<serde_json::Value>, error_body: &str) -> Opti
     let mut kwargs = sent.clone();
     kwargs["reasoning_effort"] = serde_json::Value::String("off".into());
     Some(kwargs)
+}
+
+/// Whether an error body is a server saying it cannot take image input.
+/// llama.cpp without a vision projector answers HTTP 500 "image input is
+/// not supported - hint: if this is unexpected, you may need to provide the
+/// mmproj" (ticket 0f5bc7048b33); other servers word a 400 their own way.
+fn refuses_images(error_body: &str) -> bool {
+    let lower = error_body.to_ascii_lowercase();
+    (lower.contains("image") || lower.contains("multimodal") || lower.contains("vision"))
+        && (lower.contains("not supported")
+            || lower.contains("not support")
+            || lower.contains("unsupported")
+            || lower.contains("not a multimodal"))
+}
+
+/// Replace every image in `messages` with a note saying it was not sent,
+/// when `error_body` is the server refusing image input. Returns whether
+/// anything changed — `false` for any other failure and for a request that
+/// had no image, so the caller retries at most once.
+///
+/// Without this the refusal repeats on every request of the session: the
+/// image stays in the history, so in session 140 each turn failed five
+/// retries deep with a bare "HTTP 500" and the user never learned why. With
+/// it the model answers, and the note tells it what to say about the image.
+fn strip_refused_images(messages: &mut [ChatMessage], error_body: &str) -> bool {
+    if !refuses_images(error_body) {
+        return false;
+    }
+    let said = serde_json::from_str::<serde_json::Value>(error_body)
+        .ok()
+        .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or_else(|| body_excerpt(error_body));
+    let note = format!(
+        "[An image was attached here, but the model server does not accept images, so it \
+         was not sent (the server said: \"{}\"). Tell the user you cannot see it and that \
+         a vision-capable model is needed.]",
+        said.trim()
+    );
+    let mut changed = false;
+    for m in messages.iter_mut() {
+        let ChatContent::Parts(parts) = &mut m.content else { continue };
+        if !parts.iter().any(|p| matches!(p, ContentPart::ImageUrl { .. })) {
+            continue;
+        }
+        changed = true;
+        // A text-only server is sent a plain string, as it would be for a
+        // message that never had an image.
+        let text = parts
+            .iter()
+            .map(|p| match p {
+                ContentPart::Text { text } => text.as_str(),
+                ContentPart::ImageUrl { .. } => note.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        m.content = ChatContent::Text(text);
+    }
+    changed
 }
 
 /// Serve one scripted call (guide §14.1). Deliberately mirrors the HTTP

@@ -480,6 +480,77 @@ mod tests {
         assert!(retry::classify(&err).is_retryable(), "429 should be retryable: {err}");
     }
 
+    /// Ticket 0f5bc7048b33 (session 140): llama.cpp with no vision
+    /// projector answers every request that carries an image with this 500.
+    /// The client asks once more with the image replaced by a note, so the
+    /// model can tell the user instead of the turn failing five retries deep.
+    #[tokio::test]
+    async fn an_image_the_server_refuses_is_resent_as_a_note() {
+        use crate::client::{ChatContent, ChatMessage, ContentPart, ImageUrl};
+        let refusal = r#"{"error":{"code":500,"message":"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj","type":"server_error"}}"#;
+        let with_image = || {
+            vec![ChatMessage {
+                role: "user".into(),
+                content: ChatContent::Parts(vec![
+                    ContentPart::Text { text: "can you see image ?".into() },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrl { url: "data:image/jpeg;base64,AAAA".into() },
+                    },
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+            }]
+        };
+        let server = MockServer::start(vec![
+            Behaviour::ok("I cannot see it"),
+            Behaviour::ServerError { status: 500, body: refusal.into() },
+        ])
+        .await
+        .unwrap();
+        let client = LlmClient::new(&server.base_url, "mock", None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = client.chat_stream(with_image(), None, tx, None).await;
+        assert!(res.is_ok(), "{res:?}");
+        let mut text = String::new();
+        while let Ok(c) = rx.try_recv() {
+            text.push_str(&c.delta_content);
+        }
+        assert_eq!(text, "I cannot see it");
+        let reqs = server.requests().await;
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        let second: serde_json::Value = serde_json::from_str(&reqs[1].1).unwrap();
+        let content = second["messages"][0]["content"].as_str().expect("a plain string");
+        assert!(content.starts_with("can you see image ?"), "{content}");
+        assert!(content.contains("does not accept images"), "{content}");
+        assert!(content.contains("image input is not supported"), "{content}");
+        assert!(!reqs[1].1.contains("image_url"), "{}", reqs[1].1);
+
+        // A request with no image is not resent, whatever the body says.
+        let server = MockServer::start(vec![
+            Behaviour::ok("never"),
+            Behaviour::ServerError { status: 500, body: refusal.into() },
+        ])
+        .await
+        .unwrap();
+        let client = LlmClient::new(&server.base_url, "mock", None);
+        let (res, _) = collect(&client).await;
+        let f = retry::classify(&res.unwrap_err());
+        assert!(f.reason().starts_with("HTTP 500: image input is not supported"), "{f:?}");
+        assert_eq!(server.request_count().await, 1);
+
+        // An unrelated failure of a request with an image is the caller's.
+        let server = MockServer::start(vec![
+            Behaviour::ok("never"),
+            Behaviour::ServerError { status: 500, body: r#"{"error":"boom"}"#.into() },
+        ])
+        .await
+        .unwrap();
+        let client = LlmClient::new(&server.base_url, "mock", None);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(client.chat_stream(with_image(), None, tx, None).await.is_err());
+        assert_eq!(server.request_count().await, 1);
+    }
+
     #[tokio::test]
     async fn a_500_is_retryable_and_a_400_is_not() {
         let server = MockServer::start(vec![Behaviour::ServerError {

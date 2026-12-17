@@ -308,15 +308,53 @@ fn parse_multiline_for(text: &str, arity: &impl Fn(&str) -> Option<usize>) -> Op
 /// argument: at the first ` > ` outside quotes when that works, else at the
 /// last ` > ` straight after a closing quote — an odd quote *inside* the
 /// argument (an apostrophe) throws the first reading out of phase, and
-/// the second is what the line meant. Returns (expectation, args).
+/// the second is what the line meant. A ` > ` the model wrote *inside* the
+/// argument's own quotes is tried last (see [`split_inside_open_quote`]).
+/// Returns (expectation, args).
 fn split_one_arg(rest: &str) -> Option<(&str, Vec<String>)> {
     if let Some((args_part, expectation)) = split_on_expectation(rest) {
         if let Some(args) = one_arg(args_part) {
             return Some((expectation, args));
         }
     }
-    let (args_part, expectation) = split_after_last_quote(rest)?;
-    Some((expectation, one_arg(args_part)?))
+    if let Some((args_part, expectation)) = split_after_last_quote(rest) {
+        if let Some(args) = one_arg(args_part) {
+            return Some((expectation, args));
+        }
+    }
+    let (args, expectation) = split_inside_open_quote(rest)?;
+    Some((expectation, args))
+}
+
+/// A one-argument call whose expectation the model wrote *inside* the
+/// argument's own quotes — `run-pwsh '…cmd" > whether it ran'` — with no
+/// ` > ` outside the quotes at all. Neither reading above finds it, and the
+/// no-expectation fallback then hands PowerShell the whole span: its ` > `
+/// becomes a redirect to a file named after the first word of the
+/// expectation, and the second word is a parse error (ticket a7c09a07bb1f).
+///
+/// The split is only taken where the intent is not in doubt: the argument's
+/// closing quote is the last thing on the line, the ` > ` comes straight
+/// after a quote that closed the command, and what follows is a phrase — a
+/// redirect target is one word, and a ` > ` inside a command is preceded by
+/// a word, not a quote. Returns (args, expectation).
+fn split_inside_open_quote(rest: &str) -> Option<(Vec<String>, &str)> {
+    let q = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let close = rest.rfind(q)?;
+    if close < q.len_utf8() || !rest[close + q.len_utf8()..].trim().is_empty() {
+        return None;
+    }
+    let inner = &rest[q.len_utf8()..close];
+    let at = inner.rfind(" > ")?;
+    let expectation = inner[at + 3..].trim();
+    if !expectation.contains(char::is_whitespace) {
+        return None;
+    }
+    let cmd = inner[..at].trim_end();
+    if !cmd.ends_with(['\'', '"']) {
+        return None;
+    }
+    Some((vec![cmd.to_string()], expectation))
 }
 
 /// The args of a one-argument skill: the argument itself, then any extras
@@ -1877,6 +1915,42 @@ mod tests {
         // The documented escape still works.
         let tc = extract_for(r#"run-pwsh 'Write-Output \'hi\'' > greet"#, arity).unwrap();
         assert_eq!(tc.raw_args, vec!["Write-Output 'hi'".to_string()]);
+    }
+
+    /// `sessions/139` (ticket a7c09a07bb1f): the expectation written *inside*
+    /// the argument's own quotes, so no ` > ` sits outside them. Both readings
+    /// missed it and the no-expectation fallback took the whole span as the
+    /// command; PowerShell read its ` > ` as a redirect to a file named
+    /// `whether` and failed on the next word.
+    #[test]
+    fn an_expectation_inside_the_argument_is_still_the_expectation() {
+        let s = r#"run-pwsh '$L=Get-Content "p.txt"; "avg=$([int]($L|Measure-Object -Average).Average)" > whether the 113 prompts satisfy the contract'"#;
+        let tc = extract_for(s, arity).unwrap();
+        assert_eq!(
+            tc.raw_args,
+            vec![r#"$L=Get-Content "p.txt"; "avg=$([int]($L|Measure-Object -Average).Average)""#.to_string()]
+        );
+        assert_eq!(tc.expectation, "whether the 113 prompts satisfy the contract");
+        // A ` > ` inside a command is a redirect, not a separator: the word
+        // before it is not a quote, so the whole span stays the argument.
+        let tc = extract_for(r#"run-pwsh 'Get-Content a.txt > out.txt and count the lines'"#, arity).unwrap();
+        assert_eq!(tc.expectation, "");
+        assert!(tc.raw_args[0].contains("> out.txt"), "{:?}", tc.raw_args);
+    }
+
+    /// The whole reply from `sessions/139` #21 (ticket b9900f34082a, the
+    /// same shape as a7c09a07bb1f): a prose line, then the call, with the
+    /// expectation inside the argument's quotes.
+    #[test]
+    fn the_session_139_reply_reads_its_expectation() {
+        let s = r#"113 lines already exist. Let me validate them against the contract before deciding whether to regenerate or just run the pipeline.
+
+run-pwsh '$f="C:\Pograms\StabilityMatrix-win-x64\Data\Packages\SwarmUI\Data\Wildcards\experiment\main_prompts.txt"; $L=Get-Content $f -Encoding UTF8; "lines=$($L.Count)"; "blank=$(($L|?{$_ -match "^\s*$"}).Count)"; "random_ok=$(($L|?{($_ -split "<random>").Count-1 -eq 1}).Count)"; "peachfuzz=$(($L|?{$_ -match "peach fuzz"}).Count)"; "feet=$(($L|?{$_ -match "soles|bare feet|toes|polish on toes"}).Count)"; "nude=$(($L|?{$_ -match "\bnude\b"}).Count)"; "random_ph=$(($L|?{$_ -match "<random>"}).Count)"; "avg_len=$([int](($L|Measure-Object -Maximum -Average).Maximum))"; "maxlen=$(($L|Measure-Object -Maximum).Maximum)"; "minlen=$(($L|Measure-Object -Minimum).Minimum)" > whether the 113 existing prompts satisfy the power-ai.md contract'"#;
+        let tc = extract_for(s, arity).unwrap();
+        assert_eq!(tc.skill, "run-pwsh");
+        assert_eq!(tc.expectation, "whether the 113 existing prompts satisfy the power-ai.md contract");
+        assert!(tc.raw_args[0].ends_with(r#".Minimum)""#), "{:?}", tc.raw_args);
+        assert!(!tc.raw_args[0].contains(" > whether"), "{:?}", tc.raw_args);
     }
 
     #[test]

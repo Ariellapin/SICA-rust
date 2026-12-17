@@ -303,6 +303,12 @@ pub async fn run_conversation(
         let call = reg.and_then(|r| parse_tool_call::extract_for(&reply, |n| r.arity(n)));
 
         let Some(call) = call else {
+            // The finding itself as the reply, with no call around it, is
+            // still the finding (see [`bare_structured`]).
+            if let Some((raw, value)) = bare_structured(&reply, spec.schema.as_ref()) {
+                info!(label = %spec.label, "runner: structured result accepted from a bare reply");
+                return Some(Report { text: raw, structured: Some(value), tool_ok, tool_err, hops, calls });
+            }
             // A reply that *looks* like a tool call but does not parse is a
             // miscall, not an answer: nudge once, then accept it.
             let rejected = reg.and_then(|r| {
@@ -349,12 +355,18 @@ pub async fn run_conversation(
             }
             return Some(Report { text: reply, structured: None, tool_ok, tool_err, hops, calls });
         };
+        // A call that parsed renews the correction round: the budget is one
+        // per run of miscalls, not one per conversation.
+        nudged = false;
 
         // The reporting tool settles the run instead of dispatching.
         if call.skill == STRUCTURED_OUTPUT_NAME {
-            let raw = call.raw_args.first().cloned().unwrap_or_default();
-            match parse_structured(&raw, spec.schema.as_ref()) {
-                Ok(value) => {
+            let raw = structured_argument(&call, spec.schema.as_ref());
+            let parsed = parse_structured(&raw, spec.schema.as_ref()).map(|v| (raw.clone(), v)).or_else(|problem| {
+                reg.and_then(|r| later_structured(&reply, r, spec.schema.as_ref())).ok_or(problem)
+            });
+            match parsed {
+                Ok((raw, value)) => {
                     info!(label = %spec.label, "runner: structured result accepted");
                     return Some(Report {
                         text: raw,
@@ -411,10 +423,17 @@ pub async fn run_conversation(
             transcript.push(ChatMessage::text("assistant", last.clone()));
             // One final chance to settle a structured run properly.
             if spec.schema.is_some() {
+                if let Some((raw, value)) = bare_structured(&last, spec.schema.as_ref()) {
+                    return Some(Report { text: raw, structured: Some(value), tool_ok, tool_err, hops, calls });
+                }
                 if let Some(c) = reg.and_then(|r| parse_tool_call::extract_for(&last, |n| r.arity(n))) {
                     if c.skill == STRUCTURED_OUTPUT_NAME {
-                        let raw = c.raw_args.first().cloned().unwrap_or_default();
-                        if let Ok(value) = parse_structured(&raw, spec.schema.as_ref()) {
+                        let raw = structured_argument(&c, spec.schema.as_ref());
+                        let parsed = parse_structured(&raw, spec.schema.as_ref())
+                            .ok()
+                            .map(|v| (raw, v))
+                            .or_else(|| reg.and_then(|r| later_structured(&last, r, spec.schema.as_ref())));
+                        if let Some((raw, value)) = parsed {
                             return Some(Report {
                                 text: raw,
                                 structured: Some(value),
@@ -472,6 +491,78 @@ pub async fn run_conversation(
             "runner: child tool call"
         );
     }
+}
+
+/// The JSON a `structured-output` call carries. The contract is one
+/// argument holding the whole object, but a model that has the schema in
+/// front of it often writes the object's *fields* as the call's arguments —
+/// one `<parameter=category>` tag per field (the investigator's run on
+/// ticket 0f5bc7048b33), or `"args": {"category": …}` in a fence
+/// (b0bac7de2ac0). Both runs had a complete finding and were recorded as
+/// "never reported a structured finding", because the first field's value
+/// alone ("external") is not JSON. Those two shapes are put back together
+/// here; the schema check that follows is the same for all three.
+fn structured_argument(call: &parse_tool_call::ToolCall, schema: Option<&Value>) -> String {
+    let props = schema.and_then(|s| s.get("properties")).and_then(Value::as_object);
+    let is_field = |k: &str| props.is_some_and(|p| p.contains_key(k));
+    if let Some(args) = call.args_json.as_ref().and_then(Value::as_object) {
+        if args.keys().any(|k| is_field(k)) {
+            return Value::Object(args.clone()).to_string();
+        }
+    }
+    if call.named.iter().any(|(k, _)| is_field(k)) {
+        let mut obj = serde_json::Map::new();
+        for (key, value) in &call.named {
+            let value = value.trim();
+            // A tag holds text. It is JSON only where the schema does not
+            // ask for a string — an `evidence` array, a `lesson` of null.
+            let wants_string = props
+                .and_then(|p| p.get(key))
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                == Some("string");
+            let parsed = if wants_string { None } else { serde_json::from_str::<Value>(value).ok() };
+            obj.insert(key.clone(), parsed.unwrap_or_else(|| Value::String(value.to_string())));
+        }
+        return Value::Object(obj).to_string();
+    }
+    call.raw_args.first().cloned().unwrap_or_default()
+}
+
+/// A later `structured-output` fence in the same reply that does hold a
+/// valid report, for when the first one did not. The investigator's last
+/// reply on ticket b0bac7de2ac0 opened with a fence whose `args` were `{}`,
+/// reasoned in prose, and only then wrote the fence with the finding in it;
+/// the first call is the one the parser returns.
+fn later_structured(reply: &str, reg: &SkillRegistry, schema: Option<&Value>) -> Option<(String, Value)> {
+    reply.match_indices("```tool_call").skip(1).find_map(|(at, _)| {
+        let call = parse_tool_call::extract_for(&reply[at..], |n| reg.arity(n))?;
+        if call.skill != STRUCTURED_OUTPUT_NAME {
+            return None;
+        }
+        let raw = structured_argument(&call, schema);
+        parse_structured(&raw, schema).ok().map(|value| (raw, value))
+    })
+}
+
+/// A reply that *is* the structured result: the JSON object on its own,
+/// fenced or not, perhaps with a sentence around it, and no
+/// `structured-output` call. The investigator's run on ticket cf50b4508430
+/// ended with exactly `{"category":"model_mistake",…}` and was recorded as
+/// having reported nothing. Only an object that passes the schema counts,
+/// so prose that happens to hold braces is still prose. `None` without a
+/// schema. Returns the JSON text and its value.
+fn bare_structured(reply: &str, schema: Option<&Value>) -> Option<(String, Value)> {
+    schema?;
+    let whole = reply.trim();
+    let braces = match (whole.find('{'), whole.rfind('}')) {
+        (Some(a), Some(b)) if a < b => Some(&whole[a..=b]),
+        _ => None,
+    };
+    [Some(whole), braces].into_iter().flatten().find_map(|raw| {
+        let value = parse_structured(raw, schema).ok()?;
+        value.is_object().then(|| (raw.to_string(), value))
+    })
 }
 
 /// Parse a `structured-output` argument and check it against the schema.
@@ -682,6 +773,78 @@ mod tests {
         let s = json!({"type": "array", "minItems": 1, "items": {"type": "string"}});
         assert!(!validate(&json!([]), &s, "$").is_empty());
         assert!(validate(&json!(["a"]), &s, "$").is_empty());
+    }
+
+    /// The investigator's last reply on ticket 0f5bc7048b33: the finding's
+    /// fields as `<parameter=…>` tags instead of one JSON argument.
+    #[test]
+    fn a_structured_report_written_as_separate_parameters_is_read() {
+        let schema = json!({
+            "type": "object",
+            "required": ["category", "root_cause", "evidence"],
+            "properties": {
+                "category":   { "type": "string", "enum": ["external", "harness_bug"] },
+                "root_cause": { "type": "string" },
+                "evidence":   { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "lesson":     {}
+            }
+        });
+        let arity = |n: &str| (n == STRUCTURED_OUTPUT_NAME).then_some(1usize);
+        let reply = "<tool_call>\n<function=structured-output>\n<parameter=category>\nexternal\n</parameter>\n\
+                     <parameter=root_cause>\nThe server answered 500 on every attempt.\n</parameter>\n\
+                     <parameter=evidence>\n[\"Log #9-#13 RETRY\", \"chat.rs:3377\"]\n</parameter>\n\
+                     <parameter=lesson>\nnull\n</parameter>\n</function>\n</tool_call>";
+        let call = parse_tool_call::extract_for(reply, arity).expect("a call");
+        let v = parse_structured(&structured_argument(&call, Some(&schema)), Some(&schema)).unwrap();
+        assert_eq!(v["category"], "external");
+        assert_eq!(v["root_cause"], "The server answered 500 on every attempt.");
+        assert_eq!(v["evidence"][1], "chat.rs:3377");
+        assert!(v["lesson"].is_null());
+
+        // The object alone as the whole reply (ticket cf50b4508430), bare,
+        // fenced, or after a sentence — but never prose, and never an
+        // object the schema refuses.
+        let bare = r#"{"category":"external","root_cause":"r","evidence":["e"]}"#;
+        for reply in [bare.to_string(), format!("```json\n{bare}\n```"), format!("My finding:\n{bare}")] {
+            let (_, v) = bare_structured(&reply, Some(&schema)).expect(&reply);
+            assert_eq!(v["root_cause"], "r");
+        }
+        assert!(bare_structured("The cause is {unknown}.", Some(&schema)).is_none());
+        assert!(bare_structured(r#"{"category":"external"}"#, Some(&schema)).is_none());
+        assert!(bare_structured(bare, None).is_none());
+
+        // The same fields as the fence's `args` object (ticket b0bac7de2ac0).
+        let reply = "```tool_call\n{\"skill\": \"structured-output\", \"args\": {\"category\": \"harness_bug\", \
+                     \"root_cause\": \"x\", \"evidence\": [\"a.rs:1\"]}, \"expectation\": \"final report\"}\n```";
+        let call = parse_tool_call::extract_for(reply, arity).expect("a call");
+        let v = parse_structured(&structured_argument(&call, Some(&schema)), Some(&schema)).unwrap();
+        assert_eq!(v["category"], "harness_bug");
+
+        // An empty first fence, prose, then the fence with the finding.
+        let reg = run_registry(None, Some(&schema)).unwrap();
+        let two = format!(
+            "```tool_call\n{{\"skill\": \"structured-output\", \"args\": {{}}, \"expectation\": \"final report\"}}\n```\n\n\
+             **Reasoning from what I read**\n\n{reply}"
+        );
+        let first = parse_tool_call::extract_for(&two, arity).expect("a call");
+        assert!(parse_structured(&structured_argument(&first, Some(&schema)), Some(&schema)).is_err());
+        let (_, v) = later_structured(&two, &reg, Some(&schema)).expect("the second fence");
+        assert_eq!(v["category"], "harness_bug");
+        assert!(later_structured(reply, &reg, Some(&schema)).is_none(), "one fence has no later one");
+
+        // The contract's own shape is untouched, in either wrapper.
+        let reply = "```tool_call\n{\"skill\": \"structured-output\", \"args\": {\"json\": \
+                     \"{\\\"category\\\": \\\"external\\\", \\\"root_cause\\\": \\\"y\\\", \\\"evidence\\\": [\\\"b\\\"]}\"}, \
+                     \"expectation\": \"report\"}\n```";
+        let call = parse_tool_call::extract_for(reply, arity).expect("a call");
+        let v = parse_structured(&structured_argument(&call, Some(&schema)), Some(&schema)).unwrap();
+        assert_eq!(v["root_cause"], "y");
+        let reply = "<tool_call>\n<function=structured-output>\n<parameter=json>\n\
+                     {\"category\": \"external\", \"root_cause\": \"z\", \"evidence\": [\"c\"]}\n\
+                     </parameter>\n</function>\n</tool_call>";
+        let call = parse_tool_call::extract_for(reply, arity).expect("a call");
+        let v = parse_structured(&structured_argument(&call, Some(&schema)), Some(&schema)).unwrap();
+        assert_eq!(v["root_cause"], "z");
     }
 
     #[test]

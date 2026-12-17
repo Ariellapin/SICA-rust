@@ -127,10 +127,11 @@ pub fn classify(err: &anyhow::Error) -> Failure {
     if let Some(re) = err.downcast_ref::<reqwest::Error>() {
         if let Some(status) = re.status() {
             let code = status.as_u16();
+            let reason = http_reason(err, code);
             return if code == 429 || (500..=599).contains(&code) {
-                Failure::Retryable(format!("HTTP {code}"))
+                Failure::Retryable(reason)
             } else {
-                Failure::Fatal(format!("HTTP {code}"))
+                Failure::Fatal(reason)
             };
         }
         // No status: the request never got an answer (connect, timeout,
@@ -141,6 +142,41 @@ pub fn classify(err: &anyhow::Error) -> Failure {
         return Failure::Retryable(text);
     }
     Failure::Fatal(text)
+}
+
+/// `HTTP <code>`, followed by what the server said when it said anything.
+/// The client attaches an excerpt of the error body as context
+/// (`HTTP 500: {"error":{"message":"image input is not supported…`); the
+/// status alone told nobody why session 140's requests failed (ticket
+/// 0f5bc7048b33). A JSON error's `message` is shown on its own, and the
+/// whole is capped so five retry rows stay readable.
+fn http_reason(err: &anyhow::Error, code: u16) -> String {
+    const REASON_CHARS: usize = 200;
+    let bare = format!("HTTP {code}");
+    let prefix = format!("{bare}: ");
+    let Some(body) = err
+        .chain()
+        .map(|e| e.to_string())
+        .find_map(|s| s.strip_prefix(&prefix).map(str::to_string))
+    else {
+        return bare;
+    };
+    let said = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            let e = v.get("error").unwrap_or(&v);
+            e.get("message").or(Some(e)).and_then(|m| m.as_str()).map(str::to_string)
+        })
+        .unwrap_or(body);
+    let said = said.trim();
+    if said.is_empty() {
+        return bare;
+    }
+    let mut out: String = said.chars().take(REASON_CHARS).collect();
+    if said.chars().count() > REASON_CHARS {
+        out.push('…');
+    }
+    format!("{prefix}{out}")
 }
 
 /// The delay a `429` / `503` answer asked for (dsh honours `Retry-After`).
@@ -220,6 +256,41 @@ mod tests {
         assert_eq!(classify(&make(503)), Failure::Retryable("HTTP 503".into()));
         assert_eq!(classify(&make(400)), Failure::Fatal("HTTP 400".into()));
         assert_eq!(classify(&make(401)), Failure::Fatal("HTTP 401".into()));
+    }
+
+    /// Ticket 0f5bc7048b33: the server's reason rides the failure, so the
+    /// retry rows and the final error say more than the status.
+    #[test]
+    fn an_http_failure_keeps_what_the_server_said() {
+        let make = |code: u16, ctx: &str| -> anyhow::Error {
+            let resp = http::Response::builder().status(code).body("").unwrap();
+            let e: anyhow::Error =
+                reqwest::Response::from(resp).error_for_status().unwrap_err().into();
+            e.context(ctx.to_string())
+        };
+        let f = classify(&make(
+            500,
+            r#"HTTP 500: {"error":{"code":500,"message":"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj","type":"server_error"}}"#,
+        ));
+        assert_eq!(
+            f,
+            Failure::Retryable(
+                "HTTP 500: image input is not supported - hint: if this is unexpected, \
+                 you may need to provide the mmproj"
+                    .into()
+            )
+        );
+        // A plain-text body is shown as it is; a `retry-after` layer on top
+        // does not hide it; a long one is capped.
+        let e = make(503, "HTTP 503: overloaded").context("retry-after=3");
+        assert_eq!(classify(&e), Failure::Retryable("HTTP 503: overloaded".into()));
+        assert_eq!(
+            classify(&make(401, r#"HTTP 401: {"error":"bad key"}"#)),
+            Failure::Fatal("HTTP 401: bad key".into())
+        );
+        let long = format!("HTTP 502: {}", "x".repeat(900));
+        assert!(classify(&make(502, &long)).reason().chars().count() < 220);
+        assert_eq!(classify(&make(500, "HTTP 500")), Failure::Retryable("HTTP 500".into()));
     }
 
     #[test]

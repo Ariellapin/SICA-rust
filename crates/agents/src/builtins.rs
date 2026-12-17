@@ -1252,6 +1252,82 @@ impl Skill for Glob {
     }
 }
 
+/// What one [`grep_walk`] found: the rows the model sees, the matches past
+/// the cap (kept for the spill file), and the true count.
+#[derive(Default)]
+struct GrepHits {
+    rows:     Vec<String>,
+    overflow: Vec<String>,
+    total:    usize,
+    capped:   bool,
+}
+
+/// Every line under `start` (a file, or a gitignore-aware tree) that `re`
+/// matches, as `path:line: text` rows.
+fn grep_walk(root: &Path, start: &Path, re: &regex::Regex) -> GrepHits {
+    // Matches past the cap are kept for the spill file (never for the
+    // model). Bounded too: a pattern matching every line of a tree would
+    // otherwise hold the tree in memory.
+    const OVERFLOW_CAP: usize = 20_000;
+    let mut hits = GrepHits::default();
+    let mut handle_file = |file: &Path| {
+        let Ok(text) = fs::read_to_string(file) else { return }; // binary → skip
+        for (i, line) in text.lines().enumerate() {
+            if !re.is_match(line) {
+                continue;
+            }
+            hits.total += 1;
+            let row = format!("{}:{}: {}", display_relative(root, file), i + 1, line);
+            if hits.rows.len() < MAX_GREP_MATCHES {
+                hits.rows.push(row);
+            } else {
+                hits.capped = true;
+                if hits.overflow.len() < OVERFLOW_CAP {
+                    hits.overflow.push(row);
+                }
+            }
+        }
+    };
+    if start.is_file() {
+        handle_file(start);
+    } else {
+        for entry in ignore::WalkBuilder::new(start).build().flatten() {
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                handle_file(entry.path());
+            }
+        }
+    }
+    hits
+}
+
+/// A pattern in GNU grep's basic syntax, rewritten in Rust's: there the
+/// backslashed `\| \( \) \{ \} \+ \?` are the operators and the bare
+/// characters are literals — the other way round from Rust. Other escapes
+/// (`\s`, `\.`, `\b`) mean the same in both and are kept.
+fn gnu_basic_to_rust(p: &str) -> String {
+    const OPS: [char; 7] = ['|', '(', ')', '{', '}', '+', '?'];
+    let mut out = String::with_capacity(p.len() + 8);
+    let mut chars = p.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(n) if OPS.contains(&n) => out.push(n),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push_str("\\\\"),
+            },
+            c if OPS.contains(&c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub struct Grep {
     pub root: PathBuf,
     /// The app's own skill folder, searched for a `skills/…` path the
@@ -1286,9 +1362,17 @@ impl Skill for Grep {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(".");
-        let re = match regex::Regex::new(pattern) {
-            Ok(r)  => r,
-            Err(e) => return err(&format!("bad regex {pattern:?}: {e}")),
+        // `a\|b` is GNU grep's basic syntax for an alternation; in a Rust
+        // regex it is a literal `|`. A model that writes it means the
+        // alternation (ticket 0e9cd6118320: `fn parse(\|fn arity` was a
+        // "bad regex", the bare `(` opening a group), so that reading is
+        // tried when the pattern as written does not compile or finds
+        // nothing.
+        let basic = pattern.contains("\\|").then(|| gnu_basic_to_rust(pattern));
+        let re = match (regex::Regex::new(pattern), &basic) {
+            (Ok(r), _) => Some(r),
+            (Err(_), Some(b)) if regex::Regex::new(b).is_ok() => None,
+            (Err(e), _) => return err(&format!("bad regex {pattern:?}: {e}")),
         };
         let (start, _) = match resolve_read(&root, &self.skills, path) {
             Ok(p)  => p,
@@ -1298,51 +1382,37 @@ impl Skill for Grep {
             return err(&format!("no such path: {}", start.display()));
         }
 
-        let mut rows: Vec<String> = Vec::new();
-        // Matches past the cap, kept for the spill file (never for the
-        // model). Bounded too: a pattern matching every line of a tree
-        // would otherwise hold the tree in memory.
-        let mut overflow: Vec<String> = Vec::new();
-        const OVERFLOW_CAP: usize = 20_000;
-        let mut total = 0usize;
-        let mut capped = false;
-
-        let mut handle_file = |file: &Path| {
-            let Ok(text) = fs::read_to_string(file) else { return }; // binary → skip
-            for (i, line) in text.lines().enumerate() {
-                if !re.is_match(line) {
-                    continue;
-                }
-                total += 1;
-                let row = format!("{}:{}: {}", display_relative(&root, file), i + 1, line);
-                if rows.len() < MAX_GREP_MATCHES {
-                    rows.push(row);
-                } else {
-                    capped = true;
-                    if overflow.len() < OVERFLOW_CAP {
-                        overflow.push(row);
-                    }
-                }
-            }
+        let mut hits = match &re {
+            Some(re) => grep_walk(&root, &start, re),
+            None => GrepHits::default(),
         };
-
-        if start.is_file() {
-            handle_file(&start);
-        } else {
-            for entry in ignore::WalkBuilder::new(&start).build().flatten() {
-                if entry.file_type().is_some_and(|t| t.is_file()) {
-                    handle_file(entry.path());
+        let mut note = String::new();
+        if hits.rows.is_empty() {
+            if let Some(b) = basic.as_deref().and_then(|b| regex::Regex::new(b).ok()) {
+                let again = grep_walk(&root, &start, &b);
+                if !again.rows.is_empty() || re.is_none() {
+                    hits = again;
+                    note = format!(
+                        "[read as GNU grep basic syntax, where `\\|` is an alternation: \
+                         {:?} — this tool takes Rust regex syntax, `a|b`]\n",
+                        b.as_str()
+                    );
                 }
             }
         }
+        let GrepHits { rows, overflow, total, capped } = hits;
 
         if rows.is_empty() {
             return SkillOutcome {
                 ok: true,
-                summary: format!("no matches for {pattern:?} under {}", display_relative(&root, &start)),
+                summary: format!(
+                    "{note}no matches for {pattern:?} under {}",
+                    display_relative(&root, &start)
+                ),
             };
         }
-        let mut out = rows.join("\n");
+        let mut out = note;
+        out.push_str(&rows.join("\n"));
         if capped {
             // The rest is not lost: every match goes to the spill seam
             // (guide §6.9) and the marker names the file.
@@ -2042,6 +2112,37 @@ mod tests {
         assert!(none.summary.contains("no matches"), "{}", none.summary);
         let bad = g.run(json!({ "pattern": "(", "path": "." }), ctx()).await;
         assert!(!bad.ok);
+    }
+
+    /// Ticket 0e9cd6118320: `\|` is GNU grep's basic-syntax alternation.
+    /// Written with a bare `(` it does not compile as a Rust regex; without
+    /// one it compiles to a literal `|` and finds nothing. Both are read as
+    /// the alternation the model meant, and the result says so.
+    #[tokio::test]
+    async fn grep_reads_gnu_basic_alternation() {
+        let dir = tempdir();
+        std::fs::write(
+            dir.join("p.rs"),
+            "fn parse(s: &str) {}\nfn arity(n: &str) {}\nfn other() {}\nlet t = \"a|b\";\n",
+        )
+        .unwrap();
+        let g = Grep::new(dir.clone());
+        let out = g.run(json!({ "pattern": "fn parse(\\|fn arity(", "path": "p.rs" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.contains("p.rs:1: fn parse"), "{}", out.summary);
+        assert!(out.summary.contains("p.rs:2: fn arity"), "{}", out.summary);
+        assert!(!out.summary.contains("fn other"), "{}", out.summary);
+        assert!(out.summary.contains("GNU grep basic syntax"), "{}", out.summary);
+
+        let out = g.run(json!({ "pattern": "fn parse\\|fn arity", "path": "p.rs" }), ctx()).await;
+        assert!(out.summary.contains("p.rs:2: fn arity"), "{}", out.summary);
+
+        // A literal `|` that matches as written stays a literal.
+        let out = g.run(json!({ "pattern": "a\\|b", "path": "p.rs" }), ctx()).await;
+        assert!(out.summary.contains("p.rs:4:"), "{}", out.summary);
+        assert!(!out.summary.contains("GNU"), "{}", out.summary);
+
+        assert_eq!(gnu_basic_to_rust(r"\(a\|b\)+\s"), r"(a|b)\+\s");
     }
 
     #[tokio::test]

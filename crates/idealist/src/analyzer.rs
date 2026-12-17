@@ -73,6 +73,15 @@ pub fn is_caller_error(t: &Trigger) -> bool {
     if matches!(skill, "run-cli" | "run-pwsh") && t.message.contains("\n--- hint ---\n") {
         return true;
     }
+    // A build or test run that says what is wrong with the code is the
+    // answer the model asked for, not a failed tool. The session opened to
+    // fix ticket a7c09a07bb1f filed three more this way while it worked
+    // (cf50b4508430, d5309ff6494e: its half-written edit did not compile;
+    // 056e6901607d: its new test failed), each then queued for its own
+    // investigation.
+    if matches!(skill, "run-cli" | "run-pwsh") && is_build_verdict(&lower) {
+        return true;
+    }
     // `web-search` with no `sica-settings/web.toml`: the integration is
     // opt-in and absent by default, and the result already tells the model
     // to pass the setup step to the user (ticket e3f58b140117). A file that
@@ -92,6 +101,14 @@ pub fn is_caller_error(t: &Trigger) -> bool {
         }
         _ => false,
     }
+}
+
+/// cargo reporting on the code it was given: a compile error or a failing
+/// test. Matched on cargo's own closing lines, which only it prints.
+fn is_build_verdict(lower: &str) -> bool {
+    lower.contains("error: could not compile `")
+        || lower.contains("error: test failed, to rerun pass")
+        || lower.contains("test result: failed.")
 }
 
 /// Returns `(human-readable fix, optional replacement skill name)`.
@@ -314,6 +331,22 @@ mod tests {
             (
                 "run-pwsh",
                 "exit=1\n--- stdout ---\ncargo 1.95.0\n\n--- stderr ---\n\n--- hint ---\nexit=1 with nothing on stderr",
+            ),
+            // cf50b4508430: the code under edit does not compile.
+            (
+                "run-pwsh",
+                "exit=1\n--- stdout ---\n\n--- stderr ---\n   Compiling agents v0.1.0\nerror[E0308]: mismatched types\n\
+                 error: could not compile `agents` (lib) due to 1 previous error",
+            ),
+            // 056e6901607d: a test of it fails.
+            (
+                "run-pwsh",
+                "exit=1\n--- stdout ---\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n\n\
+                 --- stderr ---\nerror: test failed, to rerun pass `-p agents --lib`",
+            ),
+            (
+                "run-cli",
+                "exit=101\n--- stdout ---\ntest result: FAILED. 3 passed; 2 failed\n--- stderr ---\n",
             ),
             // e3f58b140117: an opt-in integration nobody set up.
             (
