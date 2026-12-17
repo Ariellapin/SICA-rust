@@ -5,6 +5,10 @@ description: Read a UTF-8 file from disk, whole, with line numbers; optionally a
 Read a file from disk. You get the file's exact text, line-numbered
 (`  <n>\t<line>`) so you can quote exact lines to `edit-file`.
 
+Use `read-file`, not shell commands such as `Get-Content`, `type`, `more`,
+`cat`, `sed`, `head` or `tail`, to look at a text file. `start` and `end`
+read a line range or continue a long file.
+
 Args (JSON):
 
 ```

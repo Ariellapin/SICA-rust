@@ -2267,7 +2267,7 @@ impl ChatHub {
         if id.is_empty() {
             return (false, "usage: /job-kill <job id>".into());
         }
-        match self.jobs.kill(session_id, id) {
+        match self.jobs.kill(session_id, id, true) {
             Ok(()) => (true, format!("asked job {id} to stop")),
             Err(e) => (false, e),
         }
@@ -2397,6 +2397,10 @@ available: {}  (`/agent off` clears)", names.join(", "))
     /// Enqueue one inbox item and tell the FE what it became.
     async fn enqueue(&self, session_id: u64, item: Inbound) -> u32 {
         let accepted = item.accepted().to_string();
+        if matches!(item, Inbound::Followup { .. } | Inbound::Steer { .. }) {
+            // A `job-output` waiting on a job returns so the model reads it.
+            self.jobs.user_spoke(session_id);
+        }
         let rows = self.inbox.push(session_id, item).await;
         publish_queue(&self.event_sink, session_id, rows, &accepted)
     }
@@ -2452,6 +2456,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
             return Err("that message already left the queue".into());
         };
         self.inbox.push(session_id, Inbound::Steer { text }).await;
+        self.jobs.user_spoke(session_id);
         let rows = self.inbox.rows(session_id).await;
         publish_queue(&self.event_sink, session_id, rows, "steered");
         self.event_sink.emit(Event::LogLine {

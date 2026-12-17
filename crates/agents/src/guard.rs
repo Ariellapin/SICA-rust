@@ -21,14 +21,14 @@ pub const PREVIEW_CHARS: usize = 500;
 
 /// Skills whose *successful* call ends the chain without counting: asking
 /// the person the same question twice is not a loop when the first one was
-/// answered, and the answer is what changes. A failed call counts like any
-/// other. (dsh's `restartCountAfter`, whose base list also names its
-/// waiting tools; `job-output` joins this list once it can wait.)
+/// answered, and waiting on the same job twice is not one while the job
+/// is still running — the time passing is what changes. A failed call
+/// counts like any other. (dsh's `restartCountAfter`.)
 ///
 /// The harness controls (`todo-write`, the goal and memory skills) need no
 /// entry: they never reach the tracker, so a `todo-write` between two
 /// identical calls neither counts nor breaks the chain — dsh's `exclude`.
-pub const RESTART_AFTER: &[&str] = &[crate::control::ASK_USER_NAME];
+pub const RESTART_AFTER: &[&str] = &[crate::control::ASK_USER_NAME, crate::jobs::JOB_OUTPUT_NAME];
 
 /// State for one session.
 #[derive(Debug, Default, Clone)]

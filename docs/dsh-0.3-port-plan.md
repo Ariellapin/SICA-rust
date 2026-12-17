@@ -190,6 +190,18 @@ timeout, hand over instead of killing. Update `timeout_message`, the
 Children (`CHILD_EXCLUDED`) keep the kill, since a child has no later turn
 to read the job in.
 
+**Shipped (2026-12-18).** `run_shell` reads the pipes itself instead of
+`wait_with_output`, so at the deadline it still owns the process and its
+pipes and hands them to `JobRegistry::adopt` with the bytes already shown.
+The result is `ok`, starts `exit=running` and ends with dsh's
+`[still running after Ns; moved to background job <id>]` plus a hint that
+names `job-output … 'wait=true'`. "A child has no later turn": the rule is
+`ctx.sub.depth <= 1`, because a skill body runs one level below its call,
+so the session's own calls see 1 and a child run's see 2. A refusal by the
+per-session job limit kills as before and says why. The kill path now
+returns what the command printed before it was stopped. A stop by the
+person settles as `JobStatus::Stopped`, `stopped by the user`.
+
 ### 1.4 Job notices carry the output; `job-output` can wait (checked) — S
 
 `jobs::completion_notice` always says "N byte(s) of output are unread —
@@ -211,6 +223,16 @@ Reference: `packages/jobs/tool-jobs/README.md:32-66`. With `wait`, add one
 sentence to the job guidance: wait with `job-output`, not with
 `Start-Sleep`. dsh measured the equivalent sentence for subagents at 0
 sleep calls against 29 in 300 requests.
+
+**Shipped (2026-12-18)**, without the 16 KiB trim of settled jobs: the
+window spills to disk already, and trimming would only move unread output
+behind a file reference. The inline threshold applies to the whole
+notice. Withdrawal is ordered by a lock in `JobsBridge` so a `job-output`
+that lands before the notice reaches the inbox still cancels it. `wait`
+uses sica-rust's `timeout_secs` rather than `timeout_ms`. `job-output`
+joined `guard::RESTART_AFTER`. The "wait, not sleep" sentence sits in
+`job-output`'s description and in the hand-over hint rather than in a
+prompt section (rule P.1, item 1.8).
 
 ### 1.5 Repeat guard: bookkeeping calls and polls (checked) — S
 
@@ -263,6 +285,12 @@ without protecting any state."
 Audit every built-in's argument checks in `builtins.rs`, `control.rs` and
 `goal.rs` against the first two rules. One test per relaxed check.
 
+**Shipped (2026-12-18), mostly already true.** Every built-in already
+treats an empty optional argument as omitted, and none rejects an
+argument it does not use; `goal` reads only what its action needs. What
+changed: an unknown skill with no near name now gets the whole callable
+list, `… The skills you can call are: `a`, `b`, ….`
+
 ### 1.7 Read guidance that names the shell commands (checked absent) — S
 
 A dsh session read files with `sed -n X,Yp` 60 times. The fix was one
@@ -274,6 +302,11 @@ in `skills/read-file.md` or `prompt.rs`. Add it with the PowerShell names
 unrelated prompt revert, so pin it with a test.
 
 Replay: re-prices every recording (catalogue text).
+
+**Shipped (2026-12-18)** in `READ_FILE_DESCRIPTION` (the catalogue line),
+the seed and `skills/read-file.md`, pinned by
+`read_file_says_to_use_it_instead_of_the_shell`. With the `job-output`
+sentence it re-priced every recording by ~94 tokens.
 
 ### 1.8 Tool guidance lives with the tool — S
 
@@ -288,6 +321,12 @@ largest example.
 
 Replay: re-prices every recording. Do it in the same commit as 1.7.
 
+**Already the design.** `Skill::prompt_guidance` renders a skill's
+guidance only while it is registered, and the `workflow` reference is
+added only when `workflow` is. The one unconditional tool list is
+`memory.md`'s index, which is the user's file once seeded; it is left
+alone.
+
 ### 1.9 Offer `web-search` only when it can work (checked) — S
 
 `main.rs:258` registers `web-search` whether or not a provider key is set;
@@ -299,6 +338,13 @@ key, and re-evaluate when the settings watcher sees the file change.
 Replay: the scratch tree has no key, so the catalogue shrinks and every
 recording re-prices. Same commit as 1.7 and 1.8.
 
+**Not done: it reverses a recorded decision.** `main.rs` registers
+`web-search` without a key on purpose: "a tool that disappears when
+unconfigured teaches the model the capability does not exist, when what
+is true is that the *user* has a file to write". dsh's reason is the
+other side: the catalogue line costs every request, and the model calls
+a tool that cannot work. Left for the owner to choose.
+
 ### 1.10 Report independent outcomes independently — S
 
 A process can time out and still exit 0; a killed process on Windows
@@ -309,6 +355,12 @@ Check `agents::proc` and the result text for places where one outcome
 hides another. Also from the same description, two sentences worth adding
 to `skills/run-pwsh.md`: verify the resolved absolute path before any
 delete or move, and do not assign to automatic variables such as `$HOME`.
+
+**Shipped (2026-12-18).** sica-rust already kept timeout and exit apart
+(a timed-out command never reported an exit code). A process with no exit
+code now reads `exit=none (ended by a signal)` instead of `exit=-1`, and
+`skills/run-pwsh.md` and its seed gained the interruption, resolved-path
+and automatic-variable sentences.
 
 ### 1.11 Spill digest and fetch errors — S
 
@@ -323,6 +375,10 @@ delete or move, and do not assign to automatic variables such as `$HOME`.
   timed out", "the server certificate could not be verified", "the
   connection was interrupted", "the network or host is unreachable").
   Map `reqwest` errors the same way in `web.rs`.
+
+**Fetch errors shipped (2026-12-18)** in `web::fetch_error`: the cause
+comes first, then reqwest's whole `source()` chain, for `web-fetch` and
+`web-search` alike.
 
 ### 1.12 `apply-patch` — M, opt-in
 
@@ -344,6 +400,17 @@ Reference: `packages/fs/fs-patch/README.md`, `src/apply.ts:29-49`,
 `.md.off`, switch in Settings › Integrations) so recordings do not
 re-price, and add a `model-eval` case before deciding D4. It must go
 through `ReadBeforeEdit` like `edit-file`.
+
+**Shipped (2026-12-18)** as `agents::patch` and the `apply-patch` skill,
+opt-in on `skills/apply-patch.md` with a switch in Settings ›
+Integrations. Both argument names are read (`input`, then `patch`).
+`ReadBeforeEdit` requires a current read of every file the patch updates
+or deletes and observes every file it leaves; the permission and plan
+policies treat it as a write to every path it names. Differences from
+dsh: problems are reported all at once, not first-only; added lines take
+the line endings of the lines they replace (a mixed file stays mixed); an
+`@@` anchor that is not found is ignored rather than failing the hunk.
+`evals/apply-patch.toml` holds three cases for D4.
 
 ## Wave 2 — a stable prefix and a model that keeps its place (M × 3, S × 6)
 
@@ -855,9 +922,9 @@ idealist as a ticket source.
 1. **Wave 1**, in two sessions: 1.1, 1.2, 1.5, 1.6, 1.10 and 1.11 first
    (no catalogue change apart from the spill re-bless); then 1.3 and 1.4
    together; then 1.7, 1.8 and 1.9 in one commit with one re-bless of
-   every recording. 1.12 on its own. *1.1, 1.2, 1.5 and the spill half of
-   1.11 shipped on 2026-12-17; 1.6, 1.10 and the fetch-error half of 1.11
-   are next.*
+   every recording. 1.12 on its own. *Wave 1 shipped on 2026-12-17/18
+   except 1.9, which waits on the owner (it reverses a recorded
+   decision).*
 2. **Plan items A1 and A2**, then **8.2** and **6.7**, so Wave 2 is
    measured.
 3. **Wave 2**: 2.1 with 2.2 and 2.3 (one re-bless, one protocol bump);

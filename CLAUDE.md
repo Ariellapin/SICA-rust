@@ -126,13 +126,16 @@ Seven crates, dependency direction strictly downward. Details in
   `Command::new("cmd").args(["/C", line])`: Rust quotes the line for the MSVC
   rules, turning inner `"` into `\"`, which cmd.exe does not read. See
   [docs/notes/2026-11-03-shell-quoting-and-ticket-fixes.md](docs/notes/2026-11-03-shell-quoting-and-ticket-fixes.md).
-- Three skills are off until a doc turns them on: `skills/agent-team.md` registers
-  `agent-team` (§12.7), `skills/workflow.md` registers `workflow` (§12.5), and
+- Four skills are off until a doc turns them on: `skills/agent-team.md` registers
+  `agent-team` (§12.7), `skills/workflow.md` registers `workflow` (§12.5),
   `skills/schedule.md` registers the three reminder tools (§12.8; seeded as
-  `schedule.md.off`). The first two spend many LLM conversations per call,
-  `workflow` also adds ~575 tokens of scripting reference to every system
-  prompt while it is on, and the reminder tools add ~250 tokens of catalogue.
-  Settings › Integrations has the switches.
+  `schedule.md.off`), and `skills/apply-patch.md` registers `apply-patch`
+  (`agents::patch`; seeded as `apply-patch.md.off`). The first two spend many
+  LLM conversations per call, `workflow` also adds ~575 tokens of scripting
+  reference to every system prompt while it is on, and the reminder tools add
+  ~250 tokens of catalogue. `apply-patch` stays off until
+  `model-eval 'apply-patch'` (`evals/apply-patch.toml`) shows the model writes
+  the format reliably. Settings › Integrations has the switches.
 - Decisions the code cannot explain go in `docs/notes/<date>-<topic>.md`
   (harness guide §14.4): problem, decision, consequences, alternatives.
 - The two guide docs are CRLF like the sources (git's autocrlf checkout);

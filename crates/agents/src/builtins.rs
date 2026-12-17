@@ -14,7 +14,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::shell::{self, Shell};
 use crate::skill::{Concurrency, Skill, SkillContext, SkillOutcome};
@@ -52,7 +51,10 @@ pub const READ_FILE_DESCRIPTION: &str =
     "Read a UTF-8 file: its exact text, whole, with line numbers. \
      Positional args: <path>. Optional named args: start, end (1-based line \
      range), full. A file too long for one call returns a map of it first. \
-     Relative paths resolve against the working directory; up to 1 MiB.";
+     Relative paths resolve against the working directory; up to 1 MiB. \
+     Use this — not shell commands such as Get-Content, type, more, cat, \
+     sed, head or tail — to look at a text file; start and end read a line \
+     range or continue a long one.";
 
 pub const WRITE_FILE_DESCRIPTION: &str =
     "Write UTF-8 content to a file. Positional args: <path> <content>. \
@@ -110,7 +112,9 @@ Behaviour:
 - A failure with a known cause ends with a `--- hint ---` section saying how
   to fix it.
 - Stdout and stderr are each capped to **32 KiB** before being returned.
-- A timeout of **30 seconds** kills the child and reports an error outcome.
+- A command still running after **30 seconds** (or its `timeout_secs`) is not
+  stopped: it carries on as a background job, and the result shows what it
+  printed so far and the job id. Inside a subagent it is stopped instead.
 - The outcome `ok` mirrors the child exit code (0 = ok), reported as the
   `exit=N` marker at the top of the result.
 - Optional named arg `cwd` (JSON-fenced / native calls only): the directory
@@ -177,8 +181,13 @@ Behaviour:
 - A failure with a known cause ends with a `--- hint ---` section saying how
   to fix it.
 - Stdout and stderr are each capped to **32 KiB** before being returned.
-- A timeout of **30 seconds** kills the child and reports an error outcome.
-- The outcome `ok` mirrors the child exit code (0 = ok).
+- A command still running after **30 seconds** (or its `timeout_secs`) is not
+  stopped: it carries on as a background job, and the result shows what it
+  printed so far and the job id. Inside a subagent it is stopped instead.
+- The outcome `ok` mirrors the child exit code (0 = ok). A bare `exit=1` from
+  a command that was interrupted is the interruption, not the command failing.
+- Before deleting or moving anything, check the resolved absolute path. Do not
+  assign to automatic variables such as `$HOME`, `$PWD` or `$Error`.
 - Optional named arg `cwd` (JSON-fenced / native calls only): the directory
   to run in, relative to the working directory unless absolute. Without it
   the command runs in the working directory.
@@ -195,6 +204,10 @@ Read a file from disk. You get the file's **exact text**, never a summary of
 it, line-numbered (`  <n>\t<line>`) so you can quote exact lines to
 `edit-file`. One call returns the whole file whenever it fits — do not read
 a file in pieces to get its real text.
+
+Use `read-file`, not shell commands such as `Get-Content`, `type`, `more`,
+`cat`, `sed`, `head` or `tail`, to look at a text file. `start` and `end`
+read a line range or continue a long file.
 
 Invocation (single line):
 
@@ -379,7 +392,8 @@ impl Skill for RunCli {
             format!("ran in PowerShell — {why}, which cmd.exe does not have; call run-pwsh for PowerShell")
         });
         let run = ShellRun { exe, shell: kind, command: &command, note };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
+        let promote = promotion(&self.0, "cli", &ctx);
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout(), promote).await
     }
 }
 
@@ -470,6 +484,28 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
     }
 }
 
+//// Where a foreground command that outlives its wait goes instead of being
+/// killed: the session's job registry (dsh's `promoteOnTimeout`).
+struct Promote<'a> {
+    jobs:       &'a Arc<crate::jobs::JobRegistry>,
+    session_id: u64,
+    kind:       &'static str,
+}
+
+/// A call may hand its command over only from the session's own turn. A
+/// skill body runs one level below the call that started it, so that turn's
+/// calls see depth 1; a child run's calls (subagent, ralph, a PTC program)
+/// see 2 or more, and a child has no later turn to read the job in.
+fn promotion<'a>(
+    jobs: &'a Option<Arc<crate::jobs::JobRegistry>>,
+    kind: &'static str,
+    ctx: &SkillContext,
+) -> Option<Promote<'a>> {
+    let jobs = jobs.as_ref()?;
+    let session_id = ctx.sub.session_id?;
+    (ctx.sub.depth <= 1).then_some(Promote { jobs, session_id, kind })
+}
+
 /// Spawn a prepared shell command, cap its streams, and report
 /// `exit=N` + stdout + stderr. Shared by `run-cli` and `run-pwsh`.
 ///
@@ -478,12 +514,18 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
 /// kill-on-close Job Object so the processes *it* started die with it —
 /// without that a timed-out `cmd /C npm install` leaves `node` running.
 /// `SICA_SESSION_ID` is set for scripts that want to know their caller.
+///
+/// A command still running at `limit` becomes a background job when
+/// `promote` allows it: the call returns what it printed so far and the job
+/// id, and the command carries on. Otherwise it is killed, and the call
+/// still returns what it printed before that.
 async fn run_shell(
     mut cmd: Command,
     run: ShellRun<'_>,
     ctx: &SkillContext,
     limit: Duration,
     max: Duration,
+    promote: Option<Promote<'_>>,
 ) -> SkillOutcome {
     let exe = run.exe;
     if let Some(session) = &ctx.sub.spill_label {
@@ -494,28 +536,86 @@ async fn run_shell(
     cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return err(&format!("spawn {exe}: {e}")),
     };
+    let started_at = chrono::Utc::now().timestamp_millis();
     // Held until the child has finished: dropping it closes the job.
-    let _job = crate::proc::JobGuard::attach(&child);
-
-    let output = match timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(o))  => o,
-        Ok(Err(e)) => return err(&format!("wait {exe}: {e}")),
-        Err(_)     => return err(&shell::timeout_message(limit, max)),
+    let guard = crate::proc::JobGuard::attach(&child);
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let (mut out, mut errb) = (Vec::new(), Vec::new());
+    let (mut ob, mut eb) = ([0u8; 8192], [0u8; 8192]);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    use crate::jobs::read_some;
+    // `None`: the wait ran out with the command still running.
+    let status = loop {
+        tokio::select! {
+            n = read_some(&mut out_pipe, &mut ob) => match n {
+                Some(0) | None => out_pipe = None,
+                Some(n) => out.extend_from_slice(&ob[..n]),
+            },
+            n = read_some(&mut err_pipe, &mut eb) => match n {
+                Some(0) | None => err_pipe = None,
+                Some(n) => errb.extend_from_slice(&eb[..n]),
+            },
+            res = child.wait(), if out_pipe.is_none() && err_pipe.is_none() => match res {
+                Ok(st) => break Some(st),
+                Err(e) => return err(&format!("wait {exe}: {e}")),
+            },
+            _ = &mut deadline => break None,
+        }
     };
 
-    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let ok = output.status.success();
+    let mut stdout = String::from_utf8_lossy(&out).to_string();
+    let mut stderr = String::from_utf8_lossy(&errb).to_string();
+    let Some(status) = status else {
+        cap_stream(&mut stdout, "stdout", exe, ctx);
+        cap_stream(&mut stderr, "stderr", exe, ctx);
+        let printed = format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        let mut refused = None;
+        if let Some(p) = promote {
+            let handover = crate::jobs::Handover {
+                child,
+                guard,
+                stdout: out_pipe,
+                stderr: err_pipe,
+                shown: (out.len() + errb.len()) as u64,
+                started_at,
+            };
+            match p.jobs.adopt(p.session_id, p.kind, run.command, handover) {
+                Ok(id) => {
+                    return SkillOutcome {
+                        ok:      true,
+                        summary: format!(
+                            "exit=running\n{printed}\n[still running after {}s; moved to \
+                             background job `{id}`]\n--- hint ---\n{}",
+                            limit.as_secs(),
+                            shell::promoted_message(&id),
+                        ),
+                    };
+                }
+                // Dropping the handover kills the command, as below.
+                Err((why, _handover)) => refused = Some(why),
+            }
+        }
+        let mut summary = format!("{}\n{printed}", shell::timeout_message(limit, max));
+        if let Some(why) = refused {
+            summary.push_str(&format!("\n--- note ---\nit could not become a background job: {why}"));
+        }
+        return err(&summary);
+    };
+
+    let ok = status.success();
     // Matched against the whole stream, before the cap can cut it.
-    let code = output.status.code().unwrap_or(-1);
+    let code = status.code();
     let hint = (!ok)
         .then(|| {
             shell::failure_hint(run.shell, run.command, &stderr).or_else(|| {
-                shell::silent_exit_hint(run.shell, run.command, code, &stderr).map(str::to_string)
+                shell::silent_exit_hint(run.shell, run.command, code.unwrap_or(-1), &stderr)
+                    .map(str::to_string)
             })
         })
         .flatten();
@@ -524,7 +624,9 @@ async fn run_shell(
     // oversized output goes through, instead of the tail being discarded.
     cap_stream(&mut stdout, "stdout", exe, ctx);
     cap_stream(&mut stderr, "stderr", exe, ctx);
-    let mut summary = format!("exit={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    // A process ended by a signal has no exit code; `-1` would read as one.
+    let exit = code.map_or_else(|| "none (ended by a signal)".to_string(), |c| c.to_string());
+    let mut summary = format!("exit={exit}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
     if let Some(note) = run.note {
         summary.push_str(&format!("\n--- note ---\n{note}"));
     }
@@ -567,7 +669,8 @@ impl Skill for RunPwsh {
             return start_background(&self.0, "pwsh", &command, cmd, &ctx);
         }
         let run = ShellRun { exe, shell: Shell::PowerShell, command: &command, note: None };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
+        let promote = promotion(&self.0, "pwsh", &ctx);
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout(), promote).await
     }
 }
 
@@ -1012,7 +1115,7 @@ fn is_powershell_file(path: &Path) -> bool {
 /// to "the string is missing the terminator" on a line that had one. A
 /// PowerShell file with any non-ASCII text gets the mark; an ASCII one, and
 /// every other file, is written as given.
-fn with_script_bom<'a>(path: &Path, text: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
+pub(crate) fn with_script_bom<'a>(path: &Path, text: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
     if is_powershell_file(path) && !text.is_ascii() && !text.starts_with(UTF8_BOM) {
         (std::borrow::Cow::Owned(format!("{UTF8_BOM}{text}")), true)
     } else {
@@ -1746,6 +1849,20 @@ mod tests {
     struct NullSink;
     impl crate::agent::EventSink for NullSink {
         fn emit(&self, _ev: protocol::Event) {}
+    }
+
+    /// Plan 1.7, pinned because dsh lost the same sentence once to an
+    /// unrelated prompt change: the read tool names the shell commands it
+    /// replaces, in its catalogue line and in both copies of its doc.
+    #[test]
+    fn read_file_says_to_use_it_instead_of_the_shell() {
+        for text in [READ_FILE_DESCRIPTION, READ_FILE_SEED_MD] {
+            for name in ["Get-Content", "type", "cat", "sed", "head", "tail"] {
+                assert!(text.contains(name), "{name} missing from: {text}");
+            }
+        }
+        let doc = include_str!("../../../skills/read-file.md");
+        assert!(doc.contains("not shell commands such as `Get-Content`"), "{doc}");
     }
 
     #[test]
@@ -2499,5 +2616,48 @@ mod tests {
             "{}",
             out.summary
         );
+    }
+
+    /// Plan 1.3: a command that outlives its wait carries on as a job, and
+    /// the job's first read starts after what the call returned. A child
+    /// run's call is still stopped, and says what it printed first.
+    #[tokio::test]
+    async fn a_command_past_its_wait_becomes_a_background_job() {
+        let jobs = std::sync::Arc::new(crate::jobs::JobRegistry::new());
+        let command = if cfg!(windows) {
+            "echo first& ping -n 4 127.0.0.1 > NUL & echo second"
+        } else {
+            "echo first; sleep 3; echo second"
+        };
+        let mut c = ctx();
+        c.sub.session_id = Some(9);
+        c.sub.depth = 1;
+        let out = RunCli(Some(jobs.clone()))
+            .run(json!({ "command": command, "timeout_secs": 1 }), c)
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.starts_with("exit=running\n--- stdout ---\nfirst"), "{}", out.summary);
+        assert!(out.summary.contains("[still running after 1s; moved to background job `cli-1`]"), "{}", out.summary);
+        assert!(out.summary.contains("job-output 'cli-1' 'wait=true'"), "{}", out.summary);
+        assert_eq!(
+            jobs.wait(9, "cli-1", Duration::from_secs(20)).await,
+            crate::jobs::WaitEnd::Settled
+        );
+        let (rest, lost, status, _) = jobs.read(9, "cli-1").unwrap();
+        assert_eq!((lost, status), (0, crate::jobs::JobStatus::Exited { code: 0 }));
+        assert!(rest.contains("second") && !rest.contains("first"), "{rest:?}");
+
+        // From inside a child run: stopped, with what it printed so far.
+        let mut c = ctx();
+        c.sub.session_id = Some(9);
+        c.sub.depth = 2;
+        let out = RunCli(Some(jobs.clone()))
+            .run(json!({ "command": command, "timeout_secs": 1 }), c)
+            .await;
+        assert!(!out.ok);
+        assert!(out.summary.starts_with("timeout after 1s\n--- hint ---\n"), "{}", out.summary);
+        assert!(out.summary.contains("--- stdout ---\nfirst"), "{}", out.summary);
+        assert_eq!(jobs.list(9).len(), 1, "no second job");
+        jobs.clear(9);
     }
 }

@@ -1673,6 +1673,14 @@ Per-owner concurrency limit 10; jobs die with the process.
   model learns of it at the next step, or a follow-up turn if idle.
 - `Event::JobsChanged` (bump) for a jobs list in the FE session header.
 
+**Since 2026-12-17** (dsh 0.3 port plan items 1.3/1.4, see
+[agent-loop.md](agent-loop.md#background-jobs-wave-4)): a foreground shell
+call that outlives its timeout becomes a job instead of being killed
+(dsh's `promoteOnTimeout`), a completion notice carries up to 2 KiB of
+output inline, `job-output` can `wait=true`, a job the model killed is not
+announced and one the person stopped reads `stopped by the user`. An idle
+session is still not woken (plan decision D1).
+
 ### 12.5 `dsh-workflow`, `dsh-workflow-worker-thread`, `dsh-tool-workflow` — **done** (Wave 8)
 
 **Mechanism.** The model writes a plain JavaScript orchestration script run in

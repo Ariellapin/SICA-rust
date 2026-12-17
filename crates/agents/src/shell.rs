@@ -254,10 +254,20 @@ pub fn timeout_message(limit: std::time::Duration, max: std::time::Duration) -> 
         String::new()
     };
     format!(
-        "timeout after {}s\n--- hint ---\nthe command was stopped and its output is lost. \
-         Narrow it (a smaller folder, fewer files), {longer}start it with a \
+        "timeout after {}s\n--- hint ---\nthe command was stopped; what it printed before \
+         that is below. Narrow it (a smaller folder, fewer files), {longer}start it with a \
          `'background=true'` argument and read what it prints with job-output.",
         limit.as_secs()
+    )
+}
+
+/// What a call whose command became a background job tells the model.
+pub fn promoted_message(id: &str) -> String {
+    format!(
+        "the command is still running as job `{id}` — do not start it again. You will \
+         be told when it finishes. To wait for it, call `job-output '{id}' 'wait=true'` \
+         (not a sleep); `job-output '{id}'` reads what it printed since, and \
+         `job-kill '{id}'` stops it."
     )
 }
 

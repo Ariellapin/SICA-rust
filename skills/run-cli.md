@@ -32,7 +32,9 @@ Behaviour:
 - A failure with a known cause ends with a `--- hint ---` section saying how
   to fix it.
 - Stdout and stderr are each capped to **32 KiB** before being returned.
-- A timeout of **30 seconds** kills the child and reports an error outcome.
+- A command still running after **30 seconds** (or its `timeout_secs`) is not
+  stopped: it carries on as a background job, and the result shows what it
+  printed so far and the job id. Inside a subagent it is stopped instead.
 - The outcome `ok` mirrors the child exit code (0 = ok).
 
 Use this for build tools, git, package managers, or one-shot scripts.

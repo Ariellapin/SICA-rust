@@ -73,10 +73,16 @@ impl SkillRegistry {
         }
         near.truncate(4);
         if near.is_empty() {
-            format!(
-                "unknown skill `{name}` — nothing ran. Call only the skills listed in the \
-                 system prompt, by their exact names."
-            )
+            // Nothing close: hand over the whole list rather than send the
+            // model back to a system prompt it already misread (dsh:
+            // `unknown tool "X"; tools you can call directly: a, b, c`).
+            let mut all: Vec<&str> = self.by_name.keys().map(String::as_str).collect();
+            all.sort_unstable();
+            if all.is_empty() {
+                return format!("unknown skill `{name}` — nothing ran, and no skills are available.");
+            }
+            let list = all.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            format!("unknown skill `{name}` — nothing ran. The skills you can call are: {list}.")
         } else {
             let list = near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
             format!("unknown skill `{name}` — nothing ran. Did you mean {list}?")
@@ -395,6 +401,13 @@ mod tests {
         assert!(m.contains("`edit-file`, `read-file`, `write-file`"), "{m}");
         let m = reg.unknown_skill_message("cargo");
         assert!(m.contains("nothing ran") && !m.contains("Did you mean"), "{m}");
+        // With nothing near, the whole list, in order.
+        assert!(
+            m.ends_with("The skills you can call are: `edit-file`, `glob`, `grep`, `read-file`, `run-cli`, `run-pwsh`, `write-file`."),
+            "{m}"
+        );
+        let m = SkillRegistry::new().unknown_skill_message("cargo");
+        assert!(m.ends_with("no skills are available."), "{m}");
     }
 
     #[test]

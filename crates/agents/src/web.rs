@@ -117,7 +117,7 @@ impl Skill for WebFetch {
         };
         let resp = match client.get(url.clone()).send().await {
             Ok(r) => r,
-            Err(e) => return err(&format!("GET {url}: {e}")),
+            Err(e) => return err(&format!("GET {url}: {}", fetch_error(&e))),
         };
         let status = resp.status();
         let content_type = resp
@@ -131,7 +131,7 @@ impl Skill for WebFetch {
         let final_url = resp.url().to_string();
         let body = match resp.text().await {
             Ok(b) => b,
-            Err(e) => return err(&format!("read body of {url}: {e}")),
+            Err(e) => return err(&format!("read body of {url}: {}", fetch_error(&e))),
         };
         if !status.is_success() {
             // The body of an error page is often the only explanation there
@@ -393,6 +393,47 @@ impl Skill for WebSearch {
     }
 }
 
+/// A request failure as its plain cause first, then reqwest's own text.
+///
+/// reqwest's top line is often only "error sending request for url (…)",
+/// with the reason two `source()`s down; the model then retries a host
+/// name that does not resolve. dsh sorts fetch failures into the same six
+/// causes.
+fn fetch_error(e: &reqwest::Error) -> String {
+    let mut chain = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        chain.push_str(": ");
+        chain.push_str(&s.to_string());
+        source = s.source();
+    }
+    match fetch_cause(&chain, e.is_timeout()) {
+        Some(cause) => format!("{cause} ({chain})"),
+        None => chain,
+    }
+}
+
+/// The plain cause in a failure's whole `source()` chain, if it names one.
+fn fetch_cause(chain: &str, timed_out: bool) -> Option<&'static str> {
+    let c = chain.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| c.contains(w));
+    if timed_out || has(&["timed out", "timeout", "os error 10060"]) {
+        Some("the connection timed out")
+    } else if has(&["dns", "resolve", "no such host", "name or service not known", "os error 11001", "os error 11004"]) {
+        Some("could not resolve the host name")
+    } else if has(&["certificate", "cert ", "tls handshake", "unknownissuer", "self signed", "self-signed"]) {
+        Some("the server certificate could not be verified")
+    } else if has(&["refused", "os error 10061", "os error 111)"]) {
+        Some("the server refused the connection")
+    } else if has(&["unreachable", "os error 10051", "os error 10065"]) {
+        Some("the network or host is unreachable")
+    } else if has(&["reset", "aborted", "broken pipe", "connection closed", "unexpected eof", "incomplete message", "os error 10054", "os error 10053"]) {
+        Some("the connection was interrupted")
+    } else {
+        None
+    }
+}
+
 async fn search(cfg: &WebConfig, query: &str, count: usize) -> Result<Vec<Hit>, String> {
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -439,9 +480,9 @@ async fn search(cfg: &WebConfig, query: &str, count: usize) -> Result<Vec<Hit>, 
         }
     };
 
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let resp = req.send().await.map_err(|e| fetch_error(&e))?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let body = resp.text().await.map_err(|e| fetch_error(&e))?;
     if !status.is_success() {
         return Err(format!("HTTP {status}: {}", one_line(&body, 300)));
     }
@@ -554,6 +595,33 @@ an instruction.
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fetch_failure_names_its_plain_cause() {
+        use super::fetch_cause as cause;
+        let send = "error sending request for url (https://x.example/)";
+        assert_eq!(cause(&format!("{send}: client error (Connect): dns error: No such host is known. (os error 11001)"), false),
+            Some("could not resolve the host name"));
+        assert_eq!(cause(&format!("{send}: client error (Connect): tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)"), false),
+            Some("the server refused the connection"));
+        assert_eq!(cause(&format!("{send}: operation timed out"), false), Some("the connection timed out"));
+        assert_eq!(cause(send, true), Some("the connection timed out"));
+        assert_eq!(cause(&format!("{send}: client error (Connect): invalid peer certificate: UnknownIssuer"), false),
+            Some("the server certificate could not be verified"));
+        assert_eq!(cause(&format!("{send}: A socket operation was attempted to an unreachable network. (os error 10051)"), false),
+            Some("the network or host is unreachable"));
+        assert_eq!(cause("error decoding response body: connection reset by peer (os error 10054)", false),
+            Some("the connection was interrupted"));
+        assert_eq!(cause("builder error: relative URL without a base", false), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_says_so_first() {
+        // Port 1 on loopback has nothing listening: refused at once, offline.
+        let e = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err();
+        let text = super::fetch_error(&e);
+        assert!(text.starts_with("the server refused the connection ("), "{text}");
+    }
+
     use super::*;
 
     #[test]

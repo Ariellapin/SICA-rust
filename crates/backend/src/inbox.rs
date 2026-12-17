@@ -148,6 +148,21 @@ impl Inbox {
         q.remove(pos).map(|e| e.item)
     }
 
+    /// Take back injected context that has not reached the model yet: a
+    /// job's completion notice once `job-output` has shown the model the
+    /// same end. Returns how many items were taken.
+    pub async fn withdraw_inject(
+        &self,
+        session_id: u64,
+        matches: impl Fn(&str, &ContextSource) -> bool,
+    ) -> usize {
+        let mut g = self.queues.lock().await;
+        let Some(q) = g.get_mut(&session_id) else { return 0 };
+        let before = q.len();
+        q.retain(|e| !matches!(&e.item, Inbound::Inject { content, source } if matches(content, source)));
+        before - q.len()
+    }
+
     /// The followups waiting for this session, in run order.
     pub async fn rows(&self, session_id: u64) -> Vec<QueuedDump> {
         let g = self.queues.lock().await;
@@ -279,6 +294,28 @@ mod tests {
         // The queued user message is still waiting for its own turn.
         assert_eq!(inbox.queued(1).await, 1);
         assert!(inbox.drain_mid_turn(1).await.is_empty(), "drained items do not repeat");
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_job_notice_never_reaches_the_turn() {
+        let inbox = Inbox::new();
+        let notice = |id: &str| Inbound::Inject {
+            content: format!("Background job `{id}` (cli) exited 0. Command: x"),
+            source:  ContextSource::JobNotice,
+        };
+        inbox.push(1, notice("cli-1")).await;
+        inbox.push(1, notice("cli-12")).await;
+        inbox.push(1, followup("still mine")).await;
+        let is = |id: &'static str| {
+            move |c: &str, s: &ContextSource| {
+                matches!(s, ContextSource::JobNotice) && c.starts_with(&format!("Background job `{id}` "))
+            }
+        };
+        assert_eq!(inbox.withdraw_inject(1, is("cli-1")).await, 1, "not cli-12");
+        assert_eq!(inbox.withdraw_inject(2, is("cli-12")).await, 0, "another session's");
+        let left = inbox.drain_mid_turn(1).await;
+        assert!(matches!(&left[..], [Inbound::Inject { content, .. }] if content.contains("cli-12")));
+        assert_eq!(inbox.queued(1).await, 1, "a user message is never withdrawn");
     }
 
     #[tokio::test]

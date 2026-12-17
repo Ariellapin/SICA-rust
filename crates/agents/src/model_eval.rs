@@ -1579,6 +1579,17 @@ mod tests {
     }
 
     #[test]
+    fn the_apply_patch_suite_parses_and_names_only_that_tool() {
+        let s = parse_suite(include_str!("../../../evals/apply-patch.toml"), "apply-patch").unwrap();
+        assert_eq!(s.name, "apply-patch");
+        assert_eq!(s.cases.len(), 3);
+        for c in &s.cases {
+            let tools = c.expect_tool.as_ref().map(|t| t.as_slice()).unwrap_or_default();
+            assert_eq!(tools, vec![crate::patch::APPLY_PATCH_NAME], "{}", c.id);
+        }
+    }
+
+    #[test]
     fn default_suite_parses_and_is_within_caps() {
         let s = parse_suite(DEFAULT_SUITE_TOML, "default").unwrap();
         assert_eq!(s.name, "default");

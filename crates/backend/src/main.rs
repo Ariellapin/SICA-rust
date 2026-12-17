@@ -255,6 +255,15 @@ async fn run(args: Args) -> Result<()> {
     skill_registry.register(Arc::new(agents::EditFile::new(cwd.clone())));
     skill_registry.register(Arc::new(agents::Glob::new(cwd.clone())));
     skill_registry.register(Arc::new(agents::Grep::new(cwd.clone())));
+    // `apply-patch` (port plan 1.12) is opt-in on `skills/apply-patch.md`
+    // until `model-eval` shows the local model writes the format reliably
+    // (decision D4); off, it costs no catalogue tokens.
+    if let Err(e) = agents::patch::seed_default(&skills_path) {
+        warn!(error = %e, dir = %skills_path.display(), "seed apply-patch.md.off failed");
+    }
+    if skills_path.join(format!("{}.md", agents::patch::APPLY_PATCH_DOC_STEM)).exists() {
+        skill_registry.register(Arc::new(agents::ApplyPatch::new(cwd.clone())));
+    }
     // The web tools (guide §13.3). `web-search` registers whether or
     // not a key is configured: a tool that disappears when unconfigured
     // teaches the model the capability does not exist, when what is

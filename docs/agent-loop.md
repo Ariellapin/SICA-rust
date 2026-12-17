@@ -208,6 +208,26 @@ line plus a `ContextInjected { source: JobNotice }` in that session's
 inbox, so the model is told at its next step whether or not it thought to
 ask. It never wakes an idle session — that is the goal driver's job.
 
+Since 2026-12-17 (dsh port plan items 1.3 and 1.4):
+
+- A foreground `run-cli` / `run-pwsh` still running at its timeout is not
+  killed: `JobRegistry::adopt` takes the live process, the call returns
+  `exit=running`, what it printed so far and `[still running after Ns;
+  moved to background job cli-4]`, and the job's first read starts after
+  that. Only the session's own turn hands over; a child run's call (depth
+  2 or more) is still killed, and says what it printed first.
+- A notice whose whole text fits 2,048 bytes carries the job's unread
+  output (`Output:` and the text), which then counts as read. One with
+  nothing unread says `No new output.`. A job the model killed with
+  `job-kill` gets no notice; one the person stopped settles as `stopped by
+  the user`.
+- `job-output 'id' 'wait=true'` (`timeout_secs` default 30, up to 600)
+  returns when the job settles, the wait runs out (`[status: running,
+  wait ran out]`) or the person sends a message (`…, user steered`);
+  `ChatHub::enqueue` calls `JobRegistry::user_spoke`. A read that shows a
+  settled job's end withdraws its notice if that has not reached the model
+  yet (`JobNotifier::withdraw` → `Inbox::withdraw_inject`).
+
 Note the enabling change in `SkillRegistry::resolve`: a surplus positional
 of the form `key=value` binds to a **declared** optional arg. Without it
 the text protocol could not reach `background` or `cwd` at all — the value

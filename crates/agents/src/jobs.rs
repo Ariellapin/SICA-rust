@@ -6,7 +6,9 @@
 //! wants to start and then get on with something else.
 //!
 //! A job is that second shape. `run-cli 'cargo build' 'background=true'`
-//! returns a handle immediately (`started job cli-3`), the child keeps
+//! returns a handle immediately (`started job cli-3`); a foreground command
+//! still running at its timeout is handed over the same way
+//! ([`JobRegistry::adopt`]) instead of being killed. The child keeps
 //! running under the registry, and three generic tools cover it from then
 //! on: [`JobOutput`] returns everything printed since the last read and
 //! ends with `[status: …]`, [`JobList`] shows what is running, [`JobKill`]
@@ -54,12 +56,26 @@ pub const JOB_OUTPUT_NAME: &str = "job-output";
 pub const JOB_LIST_NAME: &str = "job-list";
 pub const JOB_KILL_NAME: &str = "job-kill";
 
+/// A completion notice no longer than this carries the job's unread output
+/// itself, so a job that printed two lines costs no `job-output` hop
+/// (dsh's `inlineOutputBytes`).
+pub const NOTICE_INLINE_BYTES: usize = 2048;
+
+/// How long `job-output 'wait=true'` waits when the call names no
+/// `timeout_secs`, and the most it may name.
+pub const WAIT_DEFAULT_SECS: u64 = 30;
+pub const WAIT_MAX_SECS: u64 = 600;
+
 /// Where a job is in its life.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobStatus {
     Running,
     Exited { code: i32 },
+    /// The model stopped it with `job-kill`.
     Killed,
+    /// The person stopped it. Said in words, so that a killed process's
+    /// exit status is not read as the command failing.
+    Stopped,
     Failed { error: String },
 }
 
@@ -69,6 +85,7 @@ impl JobStatus {
             JobStatus::Running => "running".into(),
             JobStatus::Exited { code } => format!("exited {code}"),
             JobStatus::Killed => "killed".into(),
+            JobStatus::Stopped => "stopped by the user".into(),
             JobStatus::Failed { error } => format!("failed: {error}"),
         }
     }
@@ -105,6 +122,15 @@ struct Job {
     /// `spill/<session>/job-<id>.txt`, created on the first overflow. The
     /// window is a window, not a cap — nothing the job printed is lost.
     spill:     Option<std::path::PathBuf>,
+    /// Set by a kill the person asked for, so the job settles as
+    /// [`JobStatus::Stopped`] rather than [`JobStatus::Killed`].
+    by_person: bool,
+    /// Flips to `true` when the job settles; `job-output 'wait=true'`
+    /// waits on it.
+    done:      tokio::sync::watch::Sender<bool>,
+    /// The model has seen this job's end through `job-output`, so a
+    /// completion notice still on its way would only repeat it.
+    collected: bool,
 }
 
 impl Job {
@@ -181,8 +207,24 @@ pub struct JobSummary {
 /// owning session's inbox (the model reads it at its next step), `changed`
 /// refreshes the frontend's list.
 pub trait JobNotifier: Send + Sync {
-    fn finished(&self, session_id: u64, job: &JobSummary);
+    /// A job settled. `notice` is the sentence for the session's inbox, or
+    /// `None` when the model needs none (it killed the job itself).
+    fn finished(&self, session_id: u64, job: &JobSummary, notice: Option<String>);
     fn changed(&self, session_id: u64);
+    /// `job-output` handed the model this settled job's end, so a notice
+    /// for it that has not reached the model yet should not.
+    fn withdraw(&self, _session_id: u64, _job_id: &str) {}
+}
+
+/// How a `job-output 'wait=true'` wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEnd {
+    Settled,
+    TimedOut,
+    /// The person sent a message; the model should read it rather than go
+    /// on waiting. The job keeps running.
+    Steered,
+    Unknown,
 }
 
 /// Every session's background work.
@@ -191,6 +233,22 @@ pub struct JobRegistry {
     by_session: Mutex<HashMap<u64, Vec<Job>>>,
     next:       AtomicU64,
     notifier:   OnceLock<Arc<dyn JobNotifier>>,
+    /// Bumped whenever the person sends a session a message, so a waiting
+    /// `job-output` returns to let the model read it.
+    spoke:      Mutex<HashMap<u64, tokio::sync::watch::Sender<u64>>>,
+}
+
+/// What a command printed before its foreground wait ran out, and the
+/// process still printing: everything [`JobRegistry::adopt`] needs to carry
+/// on as a job.
+pub struct Handover {
+    pub child:      tokio::process::Child,
+    pub guard:      crate::proc::JobGuard,
+    pub stdout:     Option<tokio::process::ChildStdout>,
+    pub stderr:     Option<tokio::process::ChildStderr>,
+    /// Bytes the call already returned; the job's first read starts after.
+    pub shown:      u64,
+    pub started_at: i64,
 }
 
 impl JobRegistry {
@@ -216,27 +274,61 @@ impl JobRegistry {
         command: &str,
         mut cmd: Command,
     ) -> Result<String, String> {
-        {
-            let g = self.by_session.lock().expect("jobs mutex");
-            let running = g
-                .get(&session_id)
-                .map(|v| v.iter().filter(|j| j.status.is_running()).count())
-                .unwrap_or(0);
-            if running >= MAX_JOBS_PER_SESSION {
-                return Err(format!(
-                    "this session already has {running} background job(s) running \
-                     (limit {MAX_JOBS_PER_SESSION}) — read or kill one first"
-                ));
-            }
-        }
-
+        self.room_for_one(session_id)?;
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.stdin(Stdio::null());
         cmd.kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("spawn {kind}: {e}"))?;
         let guard = crate::proc::JobGuard::attach(&child);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let handover = Handover {
+            child,
+            guard,
+            stdout,
+            stderr,
+            shown: 0,
+            started_at: chrono::Utc::now().timestamp_millis(),
+        };
+        Ok(self.watch(session_id, kind, command, handover))
+    }
 
+    /// Take over a foreground command that outlived its wait (dsh's
+    /// `promoteOnTimeout`): it keeps running as a job, and the first
+    /// `job-output` read starts after what the call already returned.
+    /// Refused only by the per-session limit; the caller then kills it.
+    pub fn adopt(
+        self: &Arc<Self>,
+        session_id: u64,
+        kind: &str,
+        command: &str,
+        handover: Handover,
+    ) -> Result<String, (String, Handover)> {
+        if let Err(e) = self.room_for_one(session_id) {
+            return Err((e, handover));
+        }
+        Ok(self.watch(session_id, kind, command, handover))
+    }
+
+    fn room_for_one(&self, session_id: u64) -> Result<(), String> {
+        let g = self.by_session.lock().expect("jobs mutex");
+        let running = g
+            .get(&session_id)
+            .map(|v| v.iter().filter(|j| j.status.is_running()).count())
+            .unwrap_or(0);
+        if running >= MAX_JOBS_PER_SESSION {
+            return Err(format!(
+                "this session already has {running} background job(s) running \
+                 (limit {MAX_JOBS_PER_SESSION}) — read or kill one first"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register a running process and watch it until it settles.
+    fn watch(self: &Arc<Self>, session_id: u64, kind: &str, command: &str, h: Handover) -> String {
+        let Handover { mut child, guard, mut stdout, mut stderr, shown, started_at } = h;
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("{kind}-{n}");
         let cancel = CancellationToken::new();
@@ -249,16 +341,17 @@ impl JobRegistry {
                 command:   command.to_string(),
                 status:    JobStatus::Running,
                 buf:       Vec::new(),
-                produced:  0,
-                read_mark: 0,
+                produced:  shown,
+                read_mark: shown,
                 cancel:    cancel.clone(),
-                started_at: chrono::Utc::now().timestamp_millis(),
+                started_at,
                 spill:     None,
+                by_person: false,
+                done:      tokio::sync::watch::Sender::new(false),
+                collected: false,
             });
         }
 
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
         let registry = Arc::clone(self);
         let job_id = id.clone();
         tokio::spawn(async move {
@@ -298,7 +391,7 @@ impl JobRegistry {
 
         info!(session_id, job = %id, %command, "job started");
         self.notify_changed(session_id);
-        Ok(id)
+        id
     }
 
     fn append(&self, session_id: u64, id: &str, chunk: &[u8]) {
@@ -310,17 +403,45 @@ impl JobRegistry {
 
     /// Record a job's final status and push the completion notice.
     fn settle(&self, session_id: u64, id: &str, status: JobStatus) {
-        let summary = {
+        let (summary, notice) = {
             let mut g = self.by_session.lock().expect("jobs mutex");
             let Some(job) = g.get_mut(&session_id).and_then(|v| find(v, id)) else {
                 return;
             };
-            job.status = status;
-            job.summary()
+            job.status = match status {
+                JobStatus::Killed if job.by_person => JobStatus::Stopped,
+                s => s,
+            };
+            // The model that killed a job knows it ended; telling it again
+            // would only spend a hop. With no notifier there is nobody to
+            // tell, and the output must stay unread for `job-output`.
+            let announce = self.notifier.get().is_some() && job.status != JobStatus::Killed;
+            let notice = announce.then(|| {
+                let unread = job.produced - job.read_mark;
+                let mut summary = job.summary();
+                // Short output travels in the notice itself, and then counts
+                // as read: a later `job-output` would only repeat it.
+                if unread > 0 && (unread as usize) < NOTICE_INLINE_BYTES {
+                    let buf_start = job.produced - job.buf.len() as u64;
+                    if job.read_mark >= buf_start {
+                        let from = (job.read_mark - buf_start) as usize;
+                        let text = String::from_utf8_lossy(&job.buf[from..]).to_string();
+                        let inline = completion_notice(&summary, Some(&text));
+                        if inline.len() <= NOTICE_INLINE_BYTES {
+                            job.read_mark = job.produced;
+                            return inline;
+                        }
+                    }
+                }
+                summary.unread = unread;
+                completion_notice(&summary, None)
+            });
+            let _ = job.done.send(true);
+            (job.summary(), notice)
         };
         info!(session_id, job = %id, status = %summary.status.label(), "job finished");
         if let Some(n) = self.notifier.get() {
-            n.finished(session_id, &summary);
+            n.finished(session_id, &summary, notice);
             n.changed(session_id);
         }
     }
@@ -341,28 +462,82 @@ impl JobRegistry {
 
     /// Output since the last read, its status line, how much scrolled out
     /// of the window before this read, and the spill file holding it.
+    ///
+    /// A read that shows the model a settled job's end withdraws that job's
+    /// completion notice if it has not reached the model yet.
     pub fn read(
         &self,
         session_id: u64,
         id: &str,
     ) -> Option<(String, u64, JobStatus, Option<std::path::PathBuf>)> {
-        let mut g = self.by_session.lock().expect("jobs mutex");
-        let job = g.get_mut(&session_id).and_then(|v| find(v, id))?;
-        let (text, lost, spill) = job.take_unread();
-        Some((text, lost, job.status.clone(), spill))
+        let (read, withdraw) = {
+            let mut g = self.by_session.lock().expect("jobs mutex");
+            let job = g.get_mut(&session_id).and_then(|v| find(v, id))?;
+            let (text, lost, spill) = job.take_unread();
+            let withdraw = !job.status.is_running() && !job.collected;
+            job.collected |= withdraw;
+            ((text, lost, job.status.clone(), spill), withdraw)
+        };
+        if withdraw {
+            if let Some(n) = self.notifier.get() {
+                n.withdraw(session_id, id);
+            }
+        }
+        Some(read)
+    }
+
+    /// Wait for a job to settle, for `limit`, or for the person to speak,
+    /// whichever comes first.
+    pub async fn wait(&self, session_id: u64, id: &str, limit: std::time::Duration) -> WaitEnd {
+        let done = {
+            let g = self.by_session.lock().expect("jobs mutex");
+            match g.get(&session_id).and_then(|v| v.iter().find(|j| j.id == id)) {
+                Some(job) => job.done.subscribe(),
+                None => return WaitEnd::Unknown,
+            }
+        };
+        let mut spoke = self.spoke_channel(session_id).subscribe();
+        spoke.mark_unchanged();
+        let mut done = done;
+        tokio::select! {
+            r = done.wait_for(|d| *d) => match r {
+                Ok(_) => WaitEnd::Settled,
+                Err(_) => WaitEnd::Unknown,
+            },
+            _ = spoke.changed() => WaitEnd::Steered,
+            _ = tokio::time::sleep(limit) => WaitEnd::TimedOut,
+        }
+    }
+
+    /// The person sent this session a message: a waiting `job-output`
+    /// returns so the model can read it.
+    pub fn user_spoke(&self, session_id: u64) {
+        self.spoke_channel(session_id).send_modify(|n| *n += 1);
+    }
+
+    fn spoke_channel(&self, session_id: u64) -> tokio::sync::watch::Sender<u64> {
+        self.spoke
+            .lock()
+            .expect("jobs mutex")
+            .entry(session_id)
+            .or_insert_with(|| tokio::sync::watch::Sender::new(0))
+            .clone()
     }
 
     /// Ask a running job to stop. The watcher task kills the child and
-    /// settles the status, so the notice goes out the usual way.
-    pub fn kill(&self, session_id: u64, id: &str) -> Result<(), String> {
-        let g = self.by_session.lock().expect("jobs mutex");
+    /// settles the status, so the notice goes out the usual way. A stop the
+    /// person asked for settles as [`JobStatus::Stopped`] and is announced;
+    /// one the model asked for settles as [`JobStatus::Killed`] and is not.
+    pub fn kill(&self, session_id: u64, id: &str, by_person: bool) -> Result<(), String> {
+        let mut g = self.by_session.lock().expect("jobs mutex");
         let job = g
-            .get(&session_id)
-            .and_then(|v| v.iter().find(|j| j.id == id))
+            .get_mut(&session_id)
+            .and_then(|v| find(v, id))
             .ok_or_else(|| format!("no job `{id}` in this session"))?;
         if !job.status.is_running() {
             return Err(format!("job `{id}` already {}", job.status.label()));
         }
+        job.by_person = by_person;
         job.cancel.cancel();
         Ok(())
     }
@@ -385,7 +560,7 @@ fn find<'a>(jobs: &'a mut [Job], id: &str) -> Option<&'a mut Job> {
 
 /// Read from a pipe that may already be closed. `None` means "this stream
 /// is done"; the select arm then stops polling it.
-async fn read_some<R>(stream: &mut Option<R>, buf: &mut [u8]) -> Option<usize>
+pub(crate) async fn read_some<R>(stream: &mut Option<R>, buf: &mut [u8]) -> Option<usize>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -397,23 +572,24 @@ where
     }
 }
 
-/// The sentence a finished job puts into its session's inbox.
-pub fn completion_notice(job: &JobSummary) -> String {
-    format!(
-        "Background job `{}` ({}) {}. Command: {}\n\
-         {} — read it with `{} '{}' > what it printed`.",
+/// The sentence a finished job puts into its session's inbox. `inline` is
+/// its unread output when that is short enough to travel with it.
+pub fn completion_notice(job: &JobSummary, inline: Option<&str>) -> String {
+    let head = format!(
+        "Background job `{}` ({}) {}. Command: {}",
         job.id,
         job.kind,
         job.status.label(),
         job.command,
-        if job.unread > 0 {
-            format!("{} byte(s) of output are unread", job.unread)
-        } else {
-            "It produced no unread output".to_string()
-        },
-        JOB_OUTPUT_NAME,
-        job.id,
-    )
+    );
+    match inline {
+        Some(text) => format!("{head}\nOutput:\n{}", text.trim_end()),
+        None if job.unread > 0 => format!(
+            "{head}\n{} byte(s) of output are unread — read it with `{JOB_OUTPUT_NAME} '{}' > what it printed`.",
+            job.unread, job.id,
+        ),
+        None => format!("{head}\nNo new output."),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -441,9 +617,18 @@ impl Skill for JobOutput {
     fn name(&self) -> &str { JOB_OUTPUT_NAME }
     fn description(&self) -> &str {
         "Read a background job's output since your last read. Positional args: \
-         <id> (e.g. `cli-3`). Ends with the job's status line."
+         <id> (e.g. `cli-3`). Ends with the job's status line. To wait for a \
+         job, pass `wait=true` (and `timeout_secs`, default 30, up to 600) \
+         instead of sleeping in a shell: the call returns when the job ends, \
+         when the wait runs out, or when the user sends a message."
     }
     fn positional_args(&self) -> Vec<String> { vec!["id".into()] }
+    fn optional_args(&self) -> Vec<String> { vec!["wait".into(), "timeout_secs".into()] }
+    fn timeout(&self) -> std::time::Duration {
+        // Past the longest wait the call may ask for, so the pipeline's own
+        // limit never cuts a wait short.
+        std::time::Duration::from_secs(WAIT_MAX_SECS + 30)
+    }
 
     async fn run(&self, args: Value, ctx: SkillContext) -> SkillOutcome {
         let session_id = match session_of(&ctx) {
@@ -453,6 +638,18 @@ impl Skill for JobOutput {
         let Some(id) = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             return fail("missing `id` arg — pass a job id like `cli-3`");
         };
+        let mut waited = None;
+        if crate::control::flag_arg(args.get("wait")) {
+            let secs = match args.get("timeout_secs") {
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            }
+            .filter(|&s| s > 0)
+            .unwrap_or(WAIT_DEFAULT_SECS)
+            .min(WAIT_MAX_SECS);
+            waited = Some(self.0.wait(session_id, id, std::time::Duration::from_secs(secs)).await);
+        }
         let Some((text, lost, status, spill)) = self.0.read(session_id, id) else {
             return fail(&format!("no job `{id}` in this session"));
         };
@@ -476,7 +673,12 @@ impl Skill for JobOutput {
         if text.is_empty() {
             out.push_str("(no new output)");
         }
-        out.push_str(&format!("\n[status: {}]", status.label()));
+        let why = match waited {
+            Some(WaitEnd::Steered) if status.is_running() => ", user steered",
+            Some(WaitEnd::TimedOut) if status.is_running() => ", wait ran out",
+            _ => "",
+        };
+        out.push_str(&format!("\n[status: {}{why}]", status.label()));
         SkillOutcome { ok: true, summary: out }
     }
 }
@@ -529,7 +731,7 @@ impl Skill for JobKill {
         let Some(id) = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             return fail("missing `id` arg — pass a job id like `cli-3`");
         };
-        match self.0.kill(session_id, id) {
+        match self.0.kill(session_id, id, false) {
             Ok(()) => SkillOutcome {
                 ok:      true,
                 summary: format!("asked job `{id}` to stop"),
@@ -598,7 +800,7 @@ mod tests {
         wait_until_done(&reg, 1, &id).await;
         assert!(reg.list(2).is_empty());
         assert!(reg.read(2, &id).is_none(), "another session cannot read it");
-        assert!(reg.kill(2, &id).is_err(), "another session cannot kill it");
+        assert!(reg.kill(2, &id, false).is_err(), "another session cannot kill it");
     }
 
     #[tokio::test]
@@ -629,10 +831,10 @@ mod tests {
             "sleep 30"
         };
         let id = reg.start_shell(1, "cli", sleep, shell(sleep)).unwrap();
-        reg.kill(1, &id).unwrap();
+        reg.kill(1, &id, false).unwrap();
         assert_eq!(wait_until_done(&reg, 1, &id).await, JobStatus::Killed);
         // Killing it twice is refused rather than silently ignored.
-        assert!(reg.kill(1, &id).is_err());
+        assert!(reg.kill(1, &id, false).is_err());
     }
 
     #[test]
@@ -649,6 +851,9 @@ mod tests {
             cancel: CancellationToken::new(),
             started_at: 0,
             spill: None,
+            by_person: false,
+            done: tokio::sync::watch::Sender::new(false),
+            collected: false,
         };
         job.append(&vec![b'a'; OUTPUT_CAP]);
         job.append(&vec![b'b'; 100]);
@@ -671,11 +876,118 @@ mod tests {
             command: "cargo build".into(),
             status:  JobStatus::Exited { code: 1 },
             unread:  4096,
-        });
+        }, None);
         assert!(notice.contains("cli-2"));
         assert!(notice.contains("exited 1"));
         assert!(notice.contains("cargo build"));
         assert!(notice.contains("4096 byte(s) of output are unread"));
         assert!(notice.contains(JOB_OUTPUT_NAME));
+    }
+
+    /// Records what the registry tells the session.
+    #[derive(Default)]
+    struct Heard {
+        notices:   Mutex<Vec<(String, Option<String>)>>,
+        withdrawn: Mutex<Vec<String>>,
+    }
+    impl JobNotifier for Heard {
+        fn finished(&self, _s: u64, job: &JobSummary, notice: Option<String>) {
+            self.notices.lock().unwrap().push((job.id.clone(), notice));
+        }
+        fn changed(&self, _s: u64) {}
+        fn withdraw(&self, _s: u64, id: &str) {
+            self.withdrawn.lock().unwrap().push(id.to_string());
+        }
+    }
+
+    fn heard_registry() -> (Arc<JobRegistry>, Arc<Heard>) {
+        let reg = Arc::new(JobRegistry::new());
+        let heard = Arc::new(Heard::default());
+        reg.attach_notifier(heard.clone());
+        (reg, heard)
+    }
+
+    fn long_sleep() -> &'static str {
+        if cfg!(windows) { "ping -n 30 127.0.0.1 > NUL" } else { "sleep 30" }
+    }
+
+    #[tokio::test]
+    async fn short_output_travels_in_the_notice_and_counts_as_read() {
+        let (reg, heard) = heard_registry();
+        let id = reg.start_shell(1, "cli", "echo hello", shell("echo hello")).unwrap();
+        wait_until_done(&reg, 1, &id).await;
+        let notices = heard.notices.lock().unwrap().clone();
+        let notice = notices[0].1.clone().expect("a notice");
+        assert!(notice.contains("exited 0") && notice.ends_with("Output:\nhello"), "{notice}");
+        let (text, _, _, _) = reg.read(1, &id).unwrap();
+        assert!(text.is_empty(), "already shown in the notice: {text:?}");
+
+        // Nothing printed: the notice says so instead of sending it to read.
+        let quiet = if cfg!(windows) { "ver > NUL" } else { "true" };
+        let id = reg.start_shell(1, "cli", quiet, shell(quiet)).unwrap();
+        wait_until_done(&reg, 1, &id).await;
+        let notice = heard.notices.lock().unwrap()[1].1.clone().unwrap();
+        assert!(notice.ends_with("No new output."), "{notice}");
+
+        // Too long to inline: the notice points at job-output.
+        let mut long = JobSummary {
+            started_at: 0,
+            id: "cli-9".into(),
+            kind: "cli".into(),
+            command: "x".into(),
+            status: JobStatus::Exited { code: 0 },
+            unread: 5000,
+        };
+        assert!(completion_notice(&long, None).contains("5000 byte(s) of output are unread"));
+        long.unread = 0;
+        assert!(completion_notice(&long, None).ends_with("No new output."));
+    }
+
+    #[tokio::test]
+    async fn a_kill_by_the_model_is_not_announced_and_a_stop_by_the_person_is() {
+        let (reg, heard) = heard_registry();
+        let a = reg.start_shell(1, "cli", long_sleep(), shell(long_sleep())).unwrap();
+        let b = reg.start_shell(1, "cli", long_sleep(), shell(long_sleep())).unwrap();
+        reg.kill(1, &a, false).unwrap();
+        reg.kill(1, &b, true).unwrap();
+        assert_eq!(wait_until_done(&reg, 1, &a).await, JobStatus::Killed);
+        assert_eq!(wait_until_done(&reg, 1, &b).await, JobStatus::Stopped);
+        let notices = heard.notices.lock().unwrap().clone();
+        let of = |id: &str| notices.iter().find(|(j, _)| j == id).unwrap().1.clone();
+        assert_eq!(of(&a), None);
+        assert!(of(&b).unwrap().contains("stopped by the user"));
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_when_the_job_does_when_time_runs_out_or_when_the_user_speaks() {
+        let (reg, heard) = heard_registry();
+        let secs = std::time::Duration::from_secs;
+        let quick = if cfg!(windows) { "ping -n 2 127.0.0.1 > NUL & echo done" } else { "sleep 1; echo done" };
+        let id = reg.start_shell(1, "cli", quick, shell(quick)).unwrap();
+        assert_eq!(reg.wait(1, &id, secs(20)).await, WaitEnd::Settled);
+        // Collecting a settled job withdraws its notice, once.
+        reg.read(1, &id).unwrap();
+        reg.read(1, &id).unwrap();
+        assert_eq!(heard.withdrawn.lock().unwrap().clone(), vec![id.clone()]);
+        // Already settled: no wait at all.
+        assert_eq!(reg.wait(1, &id, secs(20)).await, WaitEnd::Settled);
+
+        let slow = reg.start_shell(1, "cli", long_sleep(), shell(long_sleep())).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(reg.wait(1, &slow, std::time::Duration::from_millis(200)).await, WaitEnd::TimedOut);
+        assert!(started.elapsed() < secs(5));
+
+        let waiter = {
+            let reg = reg.clone();
+            let slow = slow.clone();
+            tokio::spawn(async move { reg.wait(1, &slow, secs(20)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        reg.user_spoke(2); // another session's message is not this one's
+        reg.user_spoke(1);
+        assert_eq!(waiter.await.unwrap(), WaitEnd::Steered);
+        assert!(reg.list(1).iter().any(|j| j.id == slow && j.status.is_running()), "the job keeps running");
+        assert_eq!(reg.wait(1, "cli-404", secs(1)).await, WaitEnd::Unknown);
+        reg.clear(1);
     }
 }

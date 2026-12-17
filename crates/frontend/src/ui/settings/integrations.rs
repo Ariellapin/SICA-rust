@@ -363,12 +363,12 @@ fn web_search(app: &mut App, ui: &mut egui::Ui) {
 // Opt-in skills
 // ---------------------------------------------------------------------------
 
-/// The skills a doc switches on. The first three are off until one does:
+/// The skills a doc switches on. The first four are off until one does:
 /// they spend many LLM conversations per call, or catalogue tokens on every
 /// request. `memory` is the other way round — seeded on, because remembering
 /// is the point — but the switch is the same: the presence of the file, and
 /// turning it off renames rather than deletes.
-const OPTIONAL: [(&str, &str); 4] = [
+const OPTIONAL: [(&str, &str); 5] = [
     (
         "workflow",
         "Model-written orchestration scripts (harness §12.5). One call can \
@@ -386,6 +386,12 @@ const OPTIONAL: [(&str, &str); 4] = [
          schedule-create / -list / -delete. Three catalogue entries cost \
          every request ~250 tokens while on; reminders already in a log \
          are delivered either way.",
+    ),
+    (
+        "apply-patch",
+        "Several file changes in one call, as a Codex-style patch that is \
+         written only if all of it applies. Off until model-eval shows the \
+         model writes the format reliably; one catalogue entry while on.",
     ),
     (
         "memory",
