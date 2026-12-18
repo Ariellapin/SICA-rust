@@ -117,8 +117,11 @@ prints what the model did.
   saying "the fenced ```tool_call``` JSON form" drew a syntax correction.
   `parse_tool_call::opens_tool_call_fence` now requires the fence to open a
   line.
-- Left as found: a JSON-bodied call's `args_preview` lists its arguments in
-  key order (`write-file 'PELICAN' 'answer.txt'`) although the call binds
-  them by name and runs correctly; and the model sometimes writes an
-  invented `tool_result` after its call, of which the harness runs only the
-  call.
+- **A JSON-bodied call's preview showed its arguments swapped**
+  (`write-file 'PELICAN' 'answer.txt'`): `serde_json` sorts keys, and the
+  preview took the object's values in that order. The call bound them by
+  name and ran correctly. `parse_tool_call::preview_values` now orders them
+  as the model wrote them, for the `json` and `hermes` dialects and for
+  native calls alike.
+- Left as found: the model sometimes writes an invented `tool_result` after
+  its call, of which the harness runs only the call.

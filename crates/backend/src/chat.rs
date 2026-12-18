@@ -838,17 +838,7 @@ impl ControlState {
                 return BatchEnd::Continue;
             }
         };
-        let raw_args: Vec<String> = args
-            .as_object()
-            .map(|m| {
-                m.values()
-                    .map(|v| match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let raw_args = agents::parse_tool_call::preview_values(&args, &call.arguments);
         let sub = self
             .sub_agent(sessions, session_id, client, cancel.clone())
             .await
@@ -1030,17 +1020,10 @@ impl ControlState {
                 for &k in chunk {
                     let (skill, args) =
                         parallel_call(skills, &calls[k]).expect("group checked");
-                    let raw_args: Vec<String> = args
-                        .as_object()
-                        .map(|m| {
-                            m.values()
-                                .map(|v| match v {
-                                    serde_json::Value::String(s) => s.clone(),
-                                    other => other.to_string(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let raw_args = agents::parse_tool_call::preview_values(
+                        &args,
+                        &calls[k].arguments,
+                    );
                     prepared.push((skill, args, raw_args));
                 }
                 // One sub-agent per call. They share the session's policy
