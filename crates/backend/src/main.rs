@@ -25,6 +25,7 @@ mod jobs_bridge;
 mod ipc;
 mod memory_keeper;
 mod parent_watch;
+mod repair;
 mod sessions_store;
 mod title_gen;
 mod trajectory;

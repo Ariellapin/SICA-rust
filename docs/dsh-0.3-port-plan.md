@@ -447,6 +447,23 @@ the re-emit into `reattach_after_compaction`. Measure with
 record the numbers in a note. Re-bless every scenario with more than one
 turn.
 
+**Shipped (2026-12-18)** with A1 and A2 ahead of it. `append_runtime_context`
+appends a snapshot only when its `- ` lines (the clock lines aside) differ
+from the newest one still in view, when that one is older than
+`prompt::CLOCK_REFRESH_MS`, or when none is in view; `build_history`
+re-appends one after a compaction folded it. The plan line left the
+snapshot (2.3). `chat::each_request_begins_with_the_previous_one` pins the
+property: three turns, each request's messages a prefix of the next. The
+TTFT measurement needs a live llama.cpp server and is still to do; the
+Statistics table (6.3's first half) shows `FIRST TOKEN` per turn for it.
+Shipping this exposed a bug that was already there: a chained compaction
+names a span from the previous summary (a high seq) into the tail that
+summary kept (lower seqs), and `derive_surface` read the span as a seq
+range, so it shadowed nothing. A `Replace` now removes the slice of the
+view between its two ends when both are in view, and falls back to the
+seq range otherwise
+([notes/2026-12-18-stable-prefix.md](notes/2026-12-18-stable-prefix.md)).
+
 ### 2.2 The working directory leaves the system prompt (checked) — S
 
 dsh removed `{{cwd}}` from prompt sections and carries one JSON-quoted
@@ -456,6 +473,11 @@ across children that run elsewhere. In sica-rust the built-in personas
 (`preset.rs:168`, `:187`) and skill docs interpolate `{{cwd}}`. Move the
 fact into the runtime context of 2.1 and reword the personas to "the
 working directory". Keep `{{cwd}}` resolvable for user-written skill docs.
+
+**Shipped (2026-12-18).** The runtime context carries
+`- Current working directory: "<json-quoted>"`, and the `reviewer` persona
+says "the session's working directory". The `investigator` persona keeps
+`{{cwd}}`: it renders its own child prompt, outside any session's prefix.
 
 ### 2.3 Plan mode stops rewriting the prefix (checked) — S/M
 
@@ -471,6 +493,11 @@ Port: stop composing `PLAN_POLICY` as a section; inject the policy once as
 context and append a status line per switch. Leave `exit-plan-mode`
 registered (in text mode, disclosing a tool later would itself change the
 prefix).
+
+**Shipped (2026-12-18)** as `chat::reconcile_plan_context` with two new
+context sources, `PlanPolicy` and `PlanStatus` (v34). `for_main_agent` lost
+its plan parameter. A status is appended only when the newest one in view
+says otherwise, and a compaction that folds either restores both.
 
 ### 2.4 Stale-todo reminder (checked) — S
 
@@ -492,6 +519,14 @@ most one `in_progress`, no empty or duplicate items.
 Port: a fold in `sica_core::project`, a `ContextSource::TodoReminder`, the
 check at the pre-hop boundary in `chat.rs`, and a re-attach of the list in
 `reattach_after_compaction`. Protocol bump for the new context source.
+
+**Shipped (2026-12-18)** at `control::TODO_REMINDER_AFTER` = 10 assistant
+messages, folded by `project::TodoProgress`. A `todo-write` with `[]` now
+clears the list, as the guidance tells the model to do. The re-attach
+after a compaction is A3 (`chat::reattach_todos`), and the directive says
+not to restate the list. Not taken: the at-most-one-`in_progress` rule,
+because sica-rust's control already accepts several and nothing showed
+it hurting.
 
 ### 2.5 Restart repair and brief (checked) — M
 
@@ -515,6 +550,14 @@ Resume is decision D2. If accepted, take dsh's crash-loop guard: a flag
 written false at startup and true after 60 s without a further restore; an
 unsettled previous run asks instead of resuming.
 
+**Shipped (2026-12-18)** as `backend::repair`, run by `ChatHub::new_loaded`
+on every log it loads. It closes recorded-but-unanswered calls with dsh's
+"outcome unknown" text, closes native `tool_calls` ids that were never
+started with "not started", appends `TurnEnd { interrupted }`, closes jobs
+whose `JobStarted` (3.5) has no `JobFinished` as lost, and appends a
+`RestartNotice` context that ends "Nothing was resumed automatically". D2:
+nothing resumes; the operator resumes from the card of 6.2.
+
 ### 2.6 Compaction: headroom, shrink check, and the instruction A/B (checked) — S + S
 
 - **Trigger.** dsh moved from 80% of the window to
@@ -534,6 +577,16 @@ unsettled previous run asks instead of resuming.
   by whether a fact from turn 1 survives two compactions. Build A4 only if
   the headings win.
 
+**Shipped (2026-12-18), except the judging.** The trigger needed nothing:
+sica-rust's threshold is already a share of `W − max_tokens − 512`, under
+the 95 % ceiling. The summariser's cap grows by
+`compact::REASONING_ROOM_PCT` (50 %) when the client thinks. A summary
+whose tokens are not below the folded span's fails the compaction
+(`compact::shrinks`), with a WARN and an incident, and the trimmer takes
+over. `CompactPolicy::handoff` (Settings › LLM, "Handoff sum") sends dsh's
+handoff directive instead of the eight sections. The A/B itself needs a
+live model and has not been run.
+
 ### 2.7 A malformed call is resampled once before the model is corrected — S/M
 
 dsh made unparseable tool-call arguments a retryable request error
@@ -548,6 +601,13 @@ Port: one silent resample for a reply that fails `extract_for` with call
 marks present, then the existing correction. Count resamples in
 `TurnUsage` so the idealist can see them. Check first how this interacts
 with the uncommitted correction-budget work in `runner.rs`.
+
+**Shipped (2026-12-18)** in the main loop only (child runs keep the
+correction). The malformed reply is shadowed by a `Rewind` and an
+`LlmRetry` row with reason "malformed tool call (…) — resampled" records
+it, so the retry list in the transcript and the idealist both see it;
+that row is the count, rather than a new `TurnUsage` field. The runner's
+correction budget was committed before this and is unchanged.
 
 Related, frontend-only: dsh offers "Continue generating" in an empty idle
 composer after a turn that ended on a rate limit, server error, timeout,
@@ -571,6 +631,18 @@ sends an empty retry message shown as a small receipt, not a user bubble.
 - **Process-specific values stay out of the system prompt** (ports, the
   app checkout path). Audit `agents::prompt` once for any.
 
+**Shipped (2026-12-18).** A followup claimed for a turn that cannot start
+(no LLM) goes back to the head of the queue (`Inbox::return_followup`); a
+steer is claimed only inside a running turn, after its first request
+could already have failed with the steer in the log, so nothing else was
+dropped. `sica-settings/prompt.toml` with `progress_updates = true` adds
+the section (off by default; the completion check was not re-tested
+against it). A snapshot whose model differs from the previous one carries
+the model-changed line; measuring the history against the new window
+before a switch was not done, because every request is already measured
+against the current window. The prompt audit found no port or checkout
+path: the only process value was `{{cwd}}`, moved by 2.2.
+
 ## Wave 3 — sessions (S × 4, M × 2, L × 1)
 
 ### 3.1 Fork from any message — M
@@ -593,6 +665,15 @@ Reference: `docs/subsystems/session.md:821-886`. Protocol:
 `ForkSession { before_seq: Option<u64> }`, an inherited-count field in the
 header. UI: "Fork from here" on any user message.
 
+**Shipped (2026-12-18).** `ForkSession` takes `before_seq`. The child log
+ends its copy with `EventKind::Forked { from, through_seq }`, and
+`SessionDump.inherited_through` places the transcript's divider. A cut
+inside a turn gets dsh's forked closers and `TurnEnd { forked }`; the
+closer code is shared with restart repair (`repair::open_turn_closers`).
+Job rows stay with the parent: a fork that inherited a `JobStarted` would
+report it lost on its next load. "Fork from here" sits beside "Edit" on
+every user bubble and puts that prompt back in the composer.
+
 ### 3.2 A session's folder can move, and recovers when it vanishes — S/M
 
 `session_cwd` reads the immutable header. dsh logs a
@@ -605,6 +686,16 @@ named error. Existing shells keep their own directory.
 
 Reference: `docs/subsystems/working-directory.md`. This is the prerequisite
 for worktrees (3.7) and gives the header menu a "Move to folder…" action.
+
+**Shipped (2026-12-18)** as `EventKind::WorkingDirChanged { cwd, previous }`,
+folded by `SessionLog::cwd` and by the header-only listing.
+`Request::SetSessionFolder` sets it; `MoveSession` was already taken for
+reordering within a workspace. The request is refused while a turn runs.
+"Move to folder…" is in the session row's menu. `chat::recover_cwd` runs
+before each turn. It falls back to the original folder with dsh's notice,
+or refuses the turn with an ERROR and an incident when both folders are
+gone. The runtime context names the new folder because its cwd line
+changed.
 
 ### 3.3 Lazy bodies with a projection sidecar — L
 
@@ -627,6 +718,16 @@ dsh measured a 50,294-event session taking 8,950 ms to fold because each
 event copied its parent's collections. Add a fold benchmark (8.2) before
 and after.
 
+**Measured and deferred (2026-12-18).** The bench's fold gate now also runs
+every load-time projection (8.4). On a debug build, 40,002 events take
+about 210 ms to parse, 145 ms to derive and 7 ms for all the projections
+together; opening a 1,000-turn session to its first request takes 295 ms.
+Each is linear and inside its budget. The parse is the largest share, and
+it is what a sidecar would save. Until a real session gets near these
+sizes, a cache that can disagree with the log costs more than it saves.
+Revisit when the first-request gate fails, or when a session passes about
+20,000 events.
+
 ### 3.4 Archive that knows what is running; pin; undo — S/M
 
 `archive_session` (`chat.rs:1715`) appends `SessionArchived` without
@@ -637,6 +738,18 @@ dialog lists the work by kind. Also: pin and unpin (pinned sessions lead
 every view), archive without a dialog plus an undo notice, a three-way
 filter (hide archived / all / archived only), and unarchive. Unarchive
 reverses the guide's §13 decision; it is what makes undo possible.
+
+**Shipped (2026-12-18).** `ArchiveSession { session_id, stop }` refuses a
+session with a running turn, running jobs or reminders, naming each kind
+(`ChatHub::running_work`). With `stop` it ends that work first: it
+interrupts the turn, stops the jobs as the person's own stop, and deletes
+the reminders. `EventKind::SessionUnarchived` and `UnarchiveSession` make
+the archive reversible. The newest of the two rows decides, in
+`SessionLog::archived` and in the header-only listing. In the sidebar, a
+row with visible work offers "Archive and stop". An archive from the menu
+offers Undo for eight seconds. View › "Show archived" lists archived
+sessions (`ListArchivedSessions`) with Unarchive. That is two views rather
+than dsh's three-way filter. Pin is 6.3.
 
 ### 3.5 Durable job start records — S
 
@@ -801,6 +914,14 @@ Ordered by value for one person at a desktop. Read
 | 6.10 | Session island | When the details column is hidden, its toggle shows a count per kind of ongoing work. Rule: only work running now appears, never a status or a finished result | S/M |
 | 6.11 | Smaller | Secret masking in sent text (first eight characters kept; `sk-…`, `ghp_…`, JWTs, PEM blocks; display only); separate font sizes for text, code and terminal with `Ctrl +` / `Ctrl -`; "Inherited history above" divider (3.1); a per-message Quote action in place of dsh's selection pill, which egui's per-label selection cannot do | S each |
 
+**Shipped (2026-12-18): 6.1–6.3 and 6.7, in part.**
+- **6.1.** `ui::shortcuts::TABLE` lists every binding, and `Ctrl+/` opens it with a search field. Stop is `Esc Esc` within `composer::ESC_STOP_WINDOW`; the first press shows a toast. Tooltips name the keys. Rebinding is not done.
+- **6.2.** Up/Down in an empty draft recalls this session's earlier prompts. "Continue generating" appears after a turn that ended `error` or `interrupted`; it is D2's resume. It sends a plain user message, not dsh's receipt row. While a turn runs, the send button is labelled "Queue message" or "Steer message". Not done: the draft clearing only after the backend accepts it, which needs an acknowledgement on the wire.
+- **6.3.** Rows can be pinned above the groups (stored in `settings.json`) and marked unread. A red dot marks a session whose last turn failed. While a session waits on a person, "Approval", "Plan review" or "Answer" replaces its time. "Copy session ID" is in the menu. Archive undo and filter belong to 3.4.
+- **6.7.** The trajectory's Statistics table.
+
+The work turned up an older bug: `kit::pill` sensed hover only, so egui never reported a click on it. Every pill toggle had been dead since 2026-09-04: the log-panel filters, the details tabs, Inspect/Details on tool rows, onboarding's provider pills and the trajectory toggles. `kit::tests::a_pill_takes_a_click` pins the fix. None of this has been looked at in the running app yet.
+
 **Review rules to add to the UI guide** (from `docs/ui-design-review-cases.md`,
 `docs/ui-radius.md`, `docs/defensive-patterns/client-components.md`),
 because they describe bugs an egui app has too:
@@ -896,6 +1017,8 @@ idealist as a ticket source.
   scenario in the same commit; pin measured prompt sentences with a test.
 - **8.4 Fold cost is O(1) per event.** Review `derive_surface` and the
   projections for per-event copies of growing collections before 3.3.
+  **Done (2026-12-18)** by measurement rather than reading: the fold gate
+  times every projection a load or a dump runs; see 3.3.
 
 ## Not taking
 

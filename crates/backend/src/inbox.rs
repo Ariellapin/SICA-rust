@@ -122,6 +122,17 @@ impl Inbox {
         }
     }
 
+    /// Put a claimed followup back at the head of the queue (dsh port plan
+    /// 2.8, dsh's "returned input"): the turn it was claimed for never
+    /// sent a request, so it is still the next thing the person wants run.
+    pub async fn return_followup(&self, session_id: u64, text: String, images: Vec<UserImage>) -> Vec<QueuedDump> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = self.queues.lock().await;
+        let q = g.entry(session_id).or_default();
+        q.push_front(Queued { id, item: Inbound::Followup { text, images } });
+        dump(q)
+    }
+
     /// Rewrite a waiting followup. `false` means the id named nothing — the
     /// loop claimed it first, or it was already removed.
     pub async fn edit(&self, session_id: u64, id: u64, text: String) -> bool {
@@ -214,6 +225,18 @@ mod tests {
         assert_eq!(inbox.queued(1).await, 1);
         assert_eq!(inbox.take_followup(1).await.unwrap().0, "second");
         assert!(inbox.take_followup(1).await.is_none());
+    }
+
+    /// Port plan 2.8: a followup whose turn never started goes back in
+    /// front of the ones that queued after it.
+    #[tokio::test]
+    async fn a_returned_followup_runs_next() {
+        let inbox = Inbox::new();
+        inbox.push(1, followup("first")).await;
+        inbox.push(1, followup("second")).await;
+        let (text, images) = inbox.take_followup(1).await.unwrap();
+        assert_eq!(inbox.return_followup(1, text, images).await.len(), 2);
+        assert_eq!(inbox.take_followup(1).await.unwrap().0, "first");
     }
 
     /// The dock addresses rows by id, so an id has to keep naming the same

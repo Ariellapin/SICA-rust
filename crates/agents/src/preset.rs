@@ -165,7 +165,7 @@ name: reviewer
 description: Reads the code and reports findings; never edits or runs anything.
 skills: [read-file, glob, grep]
 ---
-You are a code reviewer working in {{cwd}}.
+You are a code reviewer working in the session's working directory.
 
 Read the code before judging it, and base every finding on something you \
 actually read — quote the file and line. You have no tools for editing \
@@ -367,7 +367,10 @@ mod tests {
         seed_defaults(&dir).unwrap();
         let p = load(&dir, "reviewer").unwrap();
         assert_eq!(p.skills, vec!["read-file".to_string(), "glob".into(), "grep".into()]);
-        assert!(p.persona.contains("{{cwd}}"), "personas interpolate");
+        // The folder is in the runtime context, not the persona: a persona
+        // is part of the system prompt, which must not change across
+        // folders (dsh port plan 2.2).
+        assert!(!p.persona.contains("{{cwd}}"));
         let (all, errors) = load_dir(&dir);
         assert!(errors.is_empty());
         let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();

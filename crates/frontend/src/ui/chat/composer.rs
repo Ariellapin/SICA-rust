@@ -47,6 +47,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, disabled: bool) {
     }
 
     super::dock::draw(app, ui);
+    continue_chip(app, ui, disabled);
     card(app, ui, disabled);
     super::dock::stats_line(app, ui);
 }
@@ -72,6 +73,9 @@ fn card(app: &mut App, ui: &mut egui::Ui, disabled: bool) {
     }
 
     let turn_in_flight = last_turn_in_flight(app);
+    if input_focused && !disabled && !picker_open {
+        recall_prompt(app, ui);
+    }
     let keys = read_submit_keys(ui, input_focused && !disabled && !picker_open);
 
     // Resolved out here: the card's closure borrows the draft mutably for
@@ -219,6 +223,24 @@ fn toolbar(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             send_button(app, ui, disabled, turn_in_flight);
+            // While a turn runs, a send is a queue or a steer, and which one
+            // is a setting: say it next to the button (port plan 6.2).
+            let draft = !app.chat.draft.trim().is_empty() || !app.chat.pending_images.is_empty();
+            if turn_in_flight && draft && !disabled {
+                ui.add_space(2.0);
+                kit::label(
+                    ui,
+                    kit::txt(
+                        match app.busy_enter {
+                            BusyEnter::Queue => "Queue message",
+                            BusyEnter::Steer => "Steer message",
+                        },
+                        12.0,
+                        Weight::Regular,
+                        kit::col(app.theme.alias.label[2]),
+                    ),
+                );
+            }
             ui.add_space(4.0);
             super::meter::context_ring(app, ui);
             ui.add_space(4.0);
@@ -250,14 +272,14 @@ fn send_button(app: &mut App, ui: &mut egui::Ui, disabled: bool, turn_in_flight:
         egui::Color32::WHITE.linear_multiply(alpha),
     );
     let tip = if stop {
-        if stopping { "Stopping…" } else { "Stop generating" }
+        if stopping { "Stopping…" } else { "Stop generating (Esc Esc)" }
     } else if turn_in_flight {
         match app.busy_enter {
-            BusyEnter::Queue => "Queue this message",
-            BusyEnter::Steer => "Steer this turn",
+            BusyEnter::Queue => "Queue this message (Enter) · steer it (Ctrl+Enter)",
+            BusyEnter::Steer => "Steer this turn (Enter) · queue it (Ctrl+Enter)",
         }
     } else {
-        "Send"
+        "Send (Enter)"
     };
     if resp.on_hover_text(tip).clicked() && enabled {
         if stop {
@@ -729,6 +751,7 @@ fn parse_harness_command(text: &str) -> Option<(String, String)> {
 }
 
 fn send_message(app: &mut App, steer: bool) {
+    app.chat.recall = None;
     let mut text = std::mem::take(&mut app.chat.draft);
     let attachments = std::mem::take(&mut app.chat.pending_images);
     // A text file's card becomes `@path` in the message (§5.3): the agent
@@ -862,13 +885,139 @@ fn wrapped_rows(ui: &egui::Ui, text: &str, font_id: &egui::FontId, width: f32) -
         .max(1)
 }
 
+/// How close two Esc presses must be to stop a turn (dsh: 500 ms). One Esc
+/// also closes menus and clears selections, so a single press stopping the
+/// model was easy to do by accident (port plan 6.1).
+pub const ESC_STOP_WINDOW: f64 = 0.5;
+
+/// Whether an Esc at `now` is the second of a stop.
+pub(crate) fn second_escape(prev: Option<f64>, now: f64) -> bool {
+    prev.is_some_and(|p| now - p <= ESC_STOP_WINDOW)
+}
+
 fn handle_escape(app: &mut App, ui: &mut egui::Ui) {
     if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
     }
-    if last_turn_in_flight(app) && !app.chat.interrupt_requested {
-        app.interrupt_turn();
+    if !last_turn_in_flight(app) || app.chat.interrupt_requested {
+        return;
     }
+    let now = ui.input(|i| i.time);
+    if second_escape(app.chat.last_escape, now) {
+        app.chat.last_escape = None;
+        app.interrupt_turn();
+    } else {
+        app.chat.last_escape = Some(now);
+        app.show_toast(Icon::Stop, "Press Esc again to stop", 900);
+    }
+}
+
+/// Earlier prompts of this session, newest first, consecutive repeats once.
+fn earlier_prompts(app: &App) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in app.chat.turns.iter().rev() {
+        if t.notice.is_some() || t.user.trim().is_empty() {
+            continue;
+        }
+        if out.last() != Some(&t.user) {
+            out.push(t.user.clone());
+        }
+    }
+    out
+}
+
+/// The recall position after one Up or Down: Up walks back to older
+/// prompts and stops at the oldest, Down walks forward and past the newest
+/// returns to an empty draft.
+pub(crate) fn step_recall(cur: Option<usize>, len: usize, up: bool, down: bool) -> Option<usize> {
+    if up {
+        match cur {
+            None if len > 0 => Some(0),
+            Some(i) if i + 1 < len => Some(i + 1),
+            c => c,
+        }
+    } else if down {
+        match cur {
+            None | Some(0) => None,
+            Some(i) => Some(i - 1),
+        }
+    } else {
+        cur
+    }
+}
+
+/// Up/Down in an empty draft brings back earlier prompts (port plan 6.2).
+/// Only an empty draft, or one still holding exactly the prompt recalled,
+/// browses: anything the user typed is theirs and the arrows move the caret.
+fn recall_prompt(app: &mut App, ui: &mut egui::Ui) {
+    let prompts = earlier_prompts(app);
+    let recalled = app.chat.recall.and_then(|i| prompts.get(i));
+    let browsing = app.chat.draft.is_empty() || recalled.is_some_and(|p| *p == app.chat.draft);
+    if !browsing {
+        app.chat.recall = None;
+        return;
+    }
+    let (up, down) = ui.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+        )
+    });
+    let next = step_recall(app.chat.recall, prompts.len(), up, down);
+    if next == app.chat.recall {
+        return;
+    }
+    app.chat.recall = next;
+    app.chat.draft = next.map(|i| prompts[i].clone()).unwrap_or_default();
+    let id = egui::Id::new("chat_input_field");
+    let ctx = ui.ctx().clone();
+    let mut state = egui::widgets::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(app.chat.draft.chars().count());
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+    state.store(&ctx, id);
+}
+
+/// Finish reasons after which "Continue generating" is offered: the turn
+/// stopped on a failure, or the backend restarted under it (port plan 6.2,
+/// and decision D2 — a restart never resumes on its own; this is where the
+/// operator does).
+const RESUMABLE: &[&str] = &["error", "interrupted"];
+
+/// The text the chip sends. A plain user message: the turn it opens is the
+/// person's, and the model reads the restart notice or the error before it.
+pub const CONTINUE_PROMPT: &str = "Continue from where you stopped.";
+
+fn resumable(app: &App) -> bool {
+    // A turn finished in this run of the app knows its reason; a session
+    // loaded from disk knows it from the outline.
+    if let Some(last) = app.chat.turns.iter().rev().find(|t| t.notice.is_none()) {
+        if let Some(reason) = &last.finish_reason {
+            return RESUMABLE.contains(&reason.as_str());
+        }
+    }
+    app.stats.session_id == app.chat.session_id
+        && app
+            .stats
+            .outline
+            .last()
+            .is_some_and(|r| RESUMABLE.contains(&r.finish_reason.as_str()))
+}
+
+fn continue_chip(app: &mut App, ui: &mut egui::Ui, disabled: bool) {
+    if disabled || last_turn_in_flight(app) || !app.chat.draft.trim().is_empty() || !resumable(app) {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        if kit::pill(ui, "Continue generating", false)
+            .on_hover_text("The last turn stopped on an error or a restart. Sends \"Continue from where you stopped.\"")
+            .clicked()
+        {
+            app.chat.draft = CONTINUE_PROMPT.into();
+            send_message(app, false);
+        }
+    });
+    ui.add_space(6.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,6 +1507,24 @@ pub fn drop_overlay(app: &App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_escape_arms_and_a_second_within_half_a_second_stops() {
+        assert!(!second_escape(None, 10.0));
+        assert!(second_escape(Some(10.0), 10.4));
+        assert!(!second_escape(Some(10.0), 10.6));
+    }
+
+    #[test]
+    fn recall_walks_back_stops_at_the_oldest_and_returns_to_an_empty_draft() {
+        assert_eq!(step_recall(None, 0, true, false), None);
+        assert_eq!(step_recall(None, 3, true, false), Some(0));
+        assert_eq!(step_recall(Some(1), 3, true, false), Some(2));
+        assert_eq!(step_recall(Some(2), 3, true, false), Some(2));
+        assert_eq!(step_recall(Some(2), 3, false, true), Some(1));
+        assert_eq!(step_recall(Some(0), 3, false, true), None);
+        assert_eq!(step_recall(Some(1), 3, false, false), Some(1));
+    }
 
     #[test]
     fn harness_commands_are_whitespace_bounded() {

@@ -21,27 +21,39 @@ use agents::EventSink;
 use protocol::{Event, JobDump};
 use sica_core::event::{ContextSource, EventKind};
 
-use crate::chat::{append_event, ChatHub, Sessions};
+use crate::chat::{append_event, ChatHub};
 use crate::inbox::{Inbound, Inbox};
 
 pub struct JobsBridge {
-    sessions: Sessions,
     inbox:    Arc<Inbox>,
     events:   Arc<dyn EventSink>,
     jobs:     Arc<JobRegistry>,
     /// Orders a notice's delivery against its withdrawal, and holds the
     /// withdrawals that arrived before their notice did.
     order:    Arc<tokio::sync::Mutex<HashSet<(u64, String)>>>,
+    /// The durable `JobStarted` / `JobFinished` rows, appended by one task
+    /// in the order the registry reported them: a job that ends at once
+    /// must not log its finish before its start.
+    audit:    tokio::sync::mpsc::UnboundedSender<(u64, EventKind)>,
 }
 
 impl JobsBridge {
     pub fn new(hub: &ChatHub) -> Self {
         Self {
-            sessions: hub.sessions.clone(),
             inbox:    hub.inbox.clone(),
             events:   hub.event_sink.clone(),
             jobs:     hub.jobs.clone(),
             order:    Arc::default(),
+            audit:    {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, EventKind)>();
+                let sessions = hub.sessions.clone();
+                tokio::spawn(async move {
+                    while let Some((session_id, kind)) = rx.recv().await {
+                        append_event(&sessions, session_id, kind).await;
+                    }
+                });
+                tx
+            },
         }
     }
 
@@ -71,14 +83,13 @@ impl JobNotifier for JobsBridge {
         };
         let label = job.status.label();
         let id = job.id.clone();
-        let sessions = self.sessions.clone();
         let inbox = self.inbox.clone();
         let events = self.events.clone();
         let order = self.order.clone();
+        let _ = self.audit.send((session_id, audit));
         // The notifier is called from the job's watcher task and must not
-        // block it; the log append and the inbox push are both async.
+        // block it; the inbox push is async.
         tokio::spawn(async move {
-            append_event(&sessions, session_id, audit).await;
             if let Some(content) = notice {
                 // Under the same lock as `withdraw`, so a withdrawal that
                 // got here first is seen and one that comes later finds
@@ -95,6 +106,14 @@ impl JobNotifier for JobsBridge {
                 message: format!("job {id} {label}"),
             });
         });
+    }
+
+    fn started(&self, session_id: u64, id: &str, kind: &str, command: &str) {
+        let _ = self.audit.send((session_id, EventKind::JobStarted {
+            id:      id.into(),
+            kind:    kind.into(),
+            command: command.into(),
+        }));
     }
 
     fn changed(&self, session_id: u64) {

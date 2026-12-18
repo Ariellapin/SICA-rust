@@ -15,7 +15,7 @@ use base64::Engine as _;
 use protocol::{Event, Frame, LlmOptions, LlmState, MessageDump, PermissionMode, SessionDump, SessionMeta, UserImage};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use agents::goal::Goal;
 use agents::meter::TokenMeter;
@@ -1217,7 +1217,25 @@ impl ChatHub {
             let mut schedules = hub.schedules.try_lock().expect("fresh ChatHub");
             let mut approval_never = hub.approval_never.try_lock().expect("fresh ChatHub");
             let mut max_goal = 0;
-            for s in loaded {
+            for mut s in loaded {
+                // A log the last process left mid-turn, or with jobs
+                // running, is closed and briefed before anything reads it
+                // (port plan 2.5). Nothing resumes: that is the operator's
+                // call.
+                let r = crate::repair::repair(&mut s);
+                if !r.is_empty() {
+                    if let Err(e) = sessions_store::flush(&mut s) {
+                        warn!(error = %e, session = s.id, "flush session (restart repair) failed");
+                    }
+                    info!(
+                        session = s.id,
+                        turn = ?r.turn,
+                        unknown = r.unknown,
+                        not_started = r.not_started,
+                        lost_jobs = r.lost_jobs.len(),
+                        "restart repair"
+                    );
+                }
                 let (mode, plan, preset, goal) = control_state(&s);
                 // Reminders come back exactly as the log says (§12.8): a
                 // target that passed while the process was down is simply
@@ -1386,6 +1404,7 @@ impl ChatHub {
                 ts_start:        t.ts_start,
                 ts_end:          t.ts_end,
                 tool_calls:      t.tool_calls,
+                perf:            t.perf,
             })
             .collect();
         Some((
@@ -1511,6 +1530,10 @@ impl ChatHub {
             runs,
             schedules,
             memory,
+            inherited_through: log.events.iter().rev().find_map(|e| match e.kind {
+                EventKind::Forked { through_seq, .. } => Some(through_seq),
+                _ => None,
+            }),
         })
     }
 
@@ -1669,6 +1692,35 @@ impl ChatHub {
     /// Give a session a title of the user's own (§4.2). The auto-titler
     /// only writes over the title it wrote itself, so this pins it without a
     /// separate flag.
+    /// Move a session to `cwd` (port plan 3.2). Refused while a turn runs:
+    /// a tool mid-flight resolved its paths against the old folder. The
+    /// runtime context names the new folder at the next turn, appended
+    /// because its cwd line changed.
+    pub async fn set_session_folder(&self, id: u64, cwd: PathBuf) -> Result<(), String> {
+        if !cwd.is_dir() {
+            return Err(format!("{} is not a folder", cwd.display()));
+        }
+        if self.active_turns.lock().await.contains_key(&id) {
+            return Err("the session is running a turn; move it once the turn ends".into());
+        }
+        {
+            let mut g = self.sessions.lock().await;
+            let Some(log) = g.get_mut(&id) else {
+                return Err(format!("session {id} not found"));
+            };
+            let previous = log.cwd();
+            if previous.as_deref() == Some(cwd.as_path()) {
+                return Ok(());
+            }
+            log.append(EventKind::WorkingDirChanged { cwd, previous });
+            if let Err(e) = sessions_store::flush(log) {
+                warn!(error = %e, session_id = id, "flush session (move) failed");
+            }
+        }
+        self.publish_workspaces().await;
+        Ok(())
+    }
+
     pub async fn rename_session(&self, id: u64, title: &str) -> bool {
         let title = title.trim();
         if title.is_empty() {
@@ -1691,16 +1743,39 @@ impl ChatHub {
     /// Copy a session's completed turns into a fresh one. Cut at the last
     /// `TurnEnd`, so a turn still in flight never crosses — its tool results
     /// have not landed, and half a turn is not a conversation to resume.
-    pub async fn fork_session(&self, id: u64) -> Option<u64> {
-        let new_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    /// Fork session `id` into a new, independent session (no parent link:
+    /// dsh found that one field serving both copied history and delegation
+    /// made forks look like subagents). Without `before_seq` the cut is the
+    /// last `TurnEnd`; with it, the cut is just before that user message
+    /// (port plan 3.1), which may land inside a turn — a steer — whose open
+    /// tail then gets the fork's own closers.
+    pub async fn fork_session(&self, id: u64, before_seq: Option<u64>) -> Option<u64> {
         let mut g = self.sessions.lock().await;
         let src = g.get(&id)?;
-        let cut = src
-            .events
-            .iter()
-            .rposition(|e| matches!(e.kind, EventKind::TurnEnd { .. }))?;
+        let cut = match before_seq {
+            None => src
+                .events
+                .iter()
+                .rposition(|e| matches!(e.kind, EventKind::TurnEnd { .. }))?,
+            Some(seq) => {
+                let at = src.events.iter().position(|e| {
+                    e.seq == seq && matches!(e.kind, EventKind::UserMessage { .. })
+                })?;
+                // Index 0 is the header; a fork before the first message is
+                // an empty session in the same folder, which is allowed.
+                at.checked_sub(1)?
+            }
+        };
+        let new_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let title = format!("{} (fork)", src.title());
+        let through_seq = src.events[cut].seq;
         let mut forked = SessionLog::fork(new_id, title, &src.events, cut);
+        if let Some(open) = crate::repair::open_turn_closers(&forked.events, &crate::repair::FORKED) {
+            for kind in open.closers {
+                forked.append(kind);
+            }
+        }
+        forked.append(EventKind::Forked { from: id, through_seq });
         if let Err(e) = sessions_store::flush(&mut forked) {
             warn!(error = %e, session_id = new_id, "flush session (fork) failed");
         }
@@ -1710,13 +1785,77 @@ impl ChatHub {
         Some(new_id)
     }
 
+    /// What a session has running, by kind, as one line — empty when
+    /// nothing is (port plan 3.4).
+    pub async fn running_work(&self, id: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.active_turns.lock().await.contains_key(&id) {
+            out.push("a turn".to_string());
+        }
+        let jobs: Vec<String> = self
+            .jobs
+            .list(id)
+            .into_iter()
+            .filter(|j| j.status.is_running())
+            .map(|j| format!("`{}`", j.id))
+            .collect();
+        if !jobs.is_empty() {
+            out.push(format!("{} background job(s) ({})", jobs.len(), jobs.join(", ")));
+        }
+        let reminders = self.schedules.lock().await.get(&id).map(|r| r.len()).unwrap_or(0);
+        if reminders > 0 {
+            out.push(format!("{reminders} reminder(s)"));
+        }
+        out
+    }
+
     /// Hide a session without losing it. Unlike `delete_session` the log
     /// stays on disk and the session stays loadable by id.
-    pub async fn archive_session(&self, id: u64) -> bool {
+    ///
+    /// dsh's rule (port plan 3.4): a session with work running is not
+    /// archived behind its back. Without `stop` the archive is refused and
+    /// the error names the work; with it, the turn is interrupted, the jobs
+    /// are stopped as the person's own stop, and the reminders deleted, each
+    /// through its normal path, so the log closes the way it always does.
+    pub async fn archive_session(&self, id: u64, stop: bool) -> Result<(), String> {
+        let running = self.running_work(id).await;
+        if !running.is_empty() {
+            if !stop {
+                return Err(format!(
+                    "session {id} has {} running — archive it with \"Archive and stop\" to end that first",
+                    running.join(", ")
+                ));
+            }
+            self.interrupt_session(id).await;
+            for job in self.jobs.list(id).into_iter().filter(|j| j.status.is_running()) {
+                let _ = self.jobs.kill(id, &job.id, true);
+            }
+            let ids: Vec<String> = self
+                .schedules
+                .lock()
+                .await
+                .get(&id)
+                .map(|rows| rows.iter().map(|r| r.id.clone()).collect())
+                .unwrap_or_default();
+            for sid in ids {
+                append_event(&self.sessions, id, EventKind::Schedule {
+                    id: sid,
+                    op: "delete".into(),
+                    prompt: None,
+                    rule: None,
+                    fire_at: None,
+                    after_seconds: None,
+                    every_seconds: None,
+                    accepted_at: None,
+                })
+                .await;
+            }
+            self.control().refold_schedules(&self.sessions, id).await;
+        }
         let mut g = self.sessions.lock().await;
-        let Some(log) = g.get_mut(&id) else { return false };
+        let Some(log) = g.get_mut(&id) else { return Err(format!("session {id} not found")) };
         if log.archived() {
-            return true;
+            return Ok(());
         }
         log.append(EventKind::SessionArchived);
         if let Err(e) = sessions_store::flush(log) {
@@ -1726,7 +1865,43 @@ impl ChatHub {
         // An archived session leaves every grouping surface, so the sidebar
         // has to be told even though nothing about the registry changed.
         self.publish_workspaces().await;
+        Ok(())
+    }
+
+    /// Undo an archive (port plan 3.4).
+    pub async fn unarchive_session(&self, id: u64) -> bool {
+        {
+            let mut g = self.sessions.lock().await;
+            let Some(log) = g.get_mut(&id) else { return false };
+            if !log.archived() {
+                return true;
+            }
+            log.append(EventKind::SessionUnarchived);
+            if let Err(e) = sessions_store::flush(log) {
+                warn!(error = %e, session_id = id, "flush session (unarchive) failed");
+            }
+        }
+        self.publish_workspaces().await;
         true
+    }
+
+    /// The archived sessions, newest first.
+    pub async fn list_archived(&self) -> Vec<SessionMeta> {
+        let g = self.sessions.lock().await;
+        let mut out: Vec<SessionMeta> = g
+            .values()
+            .filter(|s| s.archived())
+            .map(|s| SessionMeta {
+                id: s.id,
+                title: s.title(),
+                created_at: s.created_at(),
+                updated_at: s.updated_at(),
+                cwd: s.cwd(),
+                scheduled: false,
+            })
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        out
     }
 
     /// Case-insensitive substring search over what each session actually
@@ -1969,8 +2144,9 @@ impl ChatHub {
     }
 
     /// Enter or leave plan mode. Durable (`PlanMode` event) and pushed
-    /// (`PlanModeChanged`); the prompt gains/loses the `PLAN_POLICY`
-    /// section on the next hop. Leaving here is the user's direct action —
+    /// (`PlanModeChanged`); the next request carries the policy (once) and
+    /// a status line as context (`reconcile_plan_context`), never a
+    /// change to the system prompt. Leaving here is the user's direct action —
     /// no review; the model leaves through `exit-plan-mode` instead.
     pub async fn set_plan_mode(&self, session_id: u64, active: bool) -> bool {
         if !self.session_exists(session_id).await {
@@ -2289,14 +2465,10 @@ impl ChatHub {
         let reserve = opt_max_tokens.unwrap_or(4096).saturating_add(512);
         let budget = window.saturating_sub(reserve).max(1024);
         let model = client.model.clone();
-        let plan_policy = if self.plans.lock().await.get(&session_id).copied().unwrap_or(false) {
-            Some(plan_policy_text())
-        } else {
-            None
-        };
+        let plan_active = self.plans.lock().await.get(&session_id).copied().unwrap_or(false);
         let (skills, persona, _) = self.effective_agent(session_id).await;
         let wh = match build_history(
-            &self.sessions, session_id, &skills, tool_mode, &model, plan_policy,
+            &self.sessions, session_id, &skills, tool_mode, &model, plan_active,
             persona.as_deref(),
         ).await {
             Ok(Some(wh)) => wh,
@@ -2672,6 +2844,13 @@ available: {}  (`/agent off` clears)", names.join(", "))
             // as busy forever and every later send queues behind a turn
             // that does not exist. A no-op on the ordinary path.
             self.active_turns.lock().await.remove(&session_id);
+            // A followup the loop claimed for this turn goes back where it
+            // was: no request went out, so dropping it would lose the
+            // person's message (port plan 2.8).
+            if source == TurnSource::Followup {
+                let rows = self.inbox.return_followup(session_id, text.clone(), images.clone()).await;
+                publish_queue(&self.event_sink, session_id, rows, "queued");
+            }
             let stranded = self.inbox.queued(session_id).await;
             self.event_sink.emit(Event::LogLine {
                 level:   "WARN".into(),
@@ -2761,6 +2940,25 @@ available: {}  (`/agent off` clears)", names.join(", "))
         // pointed at it rather than whatever it becomes.
         let file_refs = self.resolve_file_refs(session_id, &text).await;
 
+        // The folder must still be there (port plan 3.2). A vanished one
+        // falls back to the folder the session was created in, said once to
+        // the model; both gone refuses the turn before anything is written,
+        // as a denied prompt does.
+        let recovered = {
+            let mut g = self.sessions.lock().await;
+            g.get_mut(&session_id).map(recover_cwd).unwrap_or(Ok(false))
+        };
+        match recovered {
+            Ok(true) => self.publish_workspaces().await,
+            Ok(false) => {}
+            Err(message) => {
+                self.active_turns.lock().await.remove(&session_id);
+                self.event_sink.emit(Event::LogLine { level: "ERROR".into(), message: message.clone() });
+                crate::incident::outside_turn(idealist::TriggerOrigin::Other, "chat::recover_cwd", message);
+                return;
+            }
+        }
+
         // Ensure the session exists and record the user message straight
         // away — the log is flushed on every append, so the session is
         // recoverable even if the LLM call dies mid-stream.
@@ -2808,7 +3006,8 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     message: "long-term memory snapshot updated".into(),
                 });
             }
-            append_runtime_context(log, &client.model, perm_mode, turn_plan_active);
+            append_runtime_context(log, &client.model, perm_mode);
+            reconcile_plan_context(log, turn_plan_active);
             if let Some(exp) = expansion {
                 log.append(EventKind::ContextInjected {
                     surface: SurfaceOp::Append,
@@ -2962,6 +3161,13 @@ available: {}  (`/agent off` clears)", names.join(", "))
             // a second miscall ends the turn as `bad-call`, which the
             // completion check then reads.
             let mut syntax_nudged = false;
+            // Before that correction, one silent resample (port plan 2.7,
+            // dsh's `INVALID_TOOL_ARGUMENTS` retry): the malformed reply is
+            // shadowed and the same request goes out again, so the model
+            // never reads its own bad call — a weak model copies what it
+            // sees. Only when the resample miscalls too does the model get
+            // the correction.
+            let mut resampled = false;
             // Nudges spent on the reasoning-only stall in progress, and
             // whether the next request goes out with thinking off (the retry
             // after one — see `EmptyReplyBudget`).
@@ -3060,13 +3266,9 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 // Derive the history fresh from the event log each iteration:
                 // the previous hop appended both the assistant message and
                 // the tool result, so this picks them up uniformly.
-                let plan_policy = if plans.lock().await.get(&session_id).copied().unwrap_or(false) {
-                    Some(plan_policy_text())
-                } else {
-                    None
-                };
+                let plan_active = plans.lock().await.get(&session_id).copied().unwrap_or(false);
                 let mut wh = match build_history(
-                    &sessions_map, session_id, &skills, tool_mode, &model_name, plan_policy,
+                    &sessions_map, session_id, &skills, tool_mode, &model_name, plan_active,
                     persona.as_deref(),
                 ).await {
                     Ok(Some(wh)) => wh,
@@ -3130,11 +3332,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     reattach_after_compaction(&sessions_map, session_id, &hub.memory, &event_sink).await;
                     wh = match build_history(
                         &sessions_map, session_id, &skills, tool_mode, &model_name,
-                        if plans.lock().await.get(&session_id).copied().unwrap_or(false) {
-                            Some(plan_policy_text())
-                        } else {
-                            None
-                        },
+                        plans.lock().await.get(&session_id).copied().unwrap_or(false),
                         persona.as_deref(),
                     ).await {
                         Ok(Some(wh)) => wh,
@@ -3532,6 +3730,9 @@ available: {}  (`/agent off` clears)", names.join(", "))
                         budget,
                         prompt_tokens: out.usage.map(|u| u.prompt_tokens),
                         completion_tokens: out.usage.map(|u| u.completion_tokens),
+                        cached_tokens: out.usage.map(|u| u.cached_tokens).filter(|&c| c > 0),
+                        ttft_ms: out.ttft_ms,
+                        model_ms: Some(out.model_ms),
                     });
                     if let Err(e) = sessions_store::flush(log) {
                         warn!(error = %e, session_id, "flush session (after assistant msg) failed");
@@ -3695,6 +3896,36 @@ available: {}  (`/agent off` clears)", names.join(", "))
                         &out.content,
                         |name| skills.by_name.contains_key(name),
                     ) {
+                        if !resampled && hops < MAX_TOOL_HOPS && last_assistant_seq > 0 {
+                            resampled = true;
+                            let why = format!("malformed tool call ({reason}) — resampled");
+                            warn!(session_id, "assistant emitted {reason} — resampling once");
+                            event_sink.emit(Event::LlmRetry {
+                                session_id,
+                                attempt:  1,
+                                max:      1,
+                                delay_ms: 0,
+                                reason:   why.clone(),
+                            });
+                            {
+                                let mut g = sessions_map.lock().await;
+                                if let Some(log) = g.get_mut(&session_id) {
+                                    // Shadowed, never removed: the reply
+                                    // stays in the log for the reader, and
+                                    // the next request is the one this
+                                    // hop sent.
+                                    let end_seq = log.last_seq();
+                                    log.append(EventKind::Rewind { start_seq: last_assistant_seq, end_seq });
+                                    log.append(EventKind::LlmRetry {
+                                        attempt:  1,
+                                        max:      1,
+                                        delay_ms: 0,
+                                        reason:   why,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         let retrying = !syntax_nudged && hops < MAX_TOOL_HOPS;
                         let msg = format!(
                             "assistant emitted {reason} — no skill ran; {}",
@@ -4406,8 +4637,8 @@ fn append_runtime_context(
     log: &mut SessionLog,
     model: &str,
     perm_mode: PermissionMode,
-    plan_active: bool,
-) {
+) -> bool {
+    use agents::prompt::{is_clock_line, CLOCK_REFRESH_MS, RUNTIME_CONTEXT_HEADER, RUNTIME_CONTEXT_LATER};
     // Elapsed since the newest surface event, so the model can tell how
     // stale its own last message is.
     let entries = log.derive_surface();
@@ -4420,33 +4651,169 @@ fn append_runtime_context(
     let cwd = log.cwd().unwrap_or_else(sica_core::paths::working_dir);
     let mut vars = agents::prompt::standard_vars_in(model, &cwd);
     vars.insert("permission".into(), perm_mode.context_line().into());
-    vars.insert(
-        "plan".into(),
-        if plan_active {
-            "active — explore only, finish with exit-plan-mode".into()
-        } else {
-            "off".into()
-        },
-    );
     if let Some(ts) = last_ts {
         let secs = (chrono::Utc::now().timestamp_millis() - ts).max(0) / 1000;
         vars.insert("elapsed".into(), human_elapsed(secs));
     }
-    let content = agents::prompt::runtime_context_text(&vars);
-    let prev = entries
+    let body = agents::prompt::runtime_context_body(&vars);
+
+    // Append on change, never replace (dsh port plan 2.1). Replacing the
+    // previous snapshot in place rewrote bytes near the front of the
+    // history on every turn, which threw away the server's prompt cache
+    // from there on. A snapshot is appended when a fact other than the
+    // clock differs from the newest one still in view, when the clock in
+    // that one is more than ten minutes old, or when none is in view (a
+    // compaction folded it away).
+    let stable = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with("- ") && !is_clock_line(l))
+            .map(str::to_string)
+            .collect()
+    };
+    let in_view = entries
         .iter()
         .rev()
         .find(|e| matches!(e.context, Some(ContextSource::RuntimeContext)))
-        .map(|e| e.seq);
-    let surface = match prev {
-        Some(seq) => SurfaceOp::Replace { start_seq: seq, end_seq: seq },
-        None      => SurfaceOp::Append,
+        .and_then(|e| log.events.iter().rev().find(|ev| ev.seq == e.seq));
+    if let Some(ev) = in_view {
+        if let EventKind::ContextInjected { content, .. } = &ev.kind {
+            let fresh = chrono::Utc::now().timestamp_millis() - ev.ts < CLOCK_REFRESH_MS;
+            if fresh && stable(content) == stable(&body) {
+                return false;
+            }
+        }
+    }
+    let earlier = log.events.iter().any(|ev| {
+        matches!(&ev.kind, EventKind::ContextInjected { source: ContextSource::RuntimeContext, .. })
+    });
+    let header = if earlier { RUNTIME_CONTEXT_LATER } else { RUNTIME_CONTEXT_HEADER };
+    // A model switch says so in so many words (port plan 2.8): the replies
+    // above were another model's, which matters when they disagree.
+    let model_of = |text: &str| {
+        text.lines().find_map(|l| l.strip_prefix("- Model: ").map(str::to_string))
     };
+    let mut content = format!("{header}{body}");
+    if let Some(EventKind::ContextInjected { content: prev, .. }) = in_view.map(|ev| &ev.kind) {
+        if let (Some(from), Some(to)) = (model_of(prev), model_of(&body)) {
+            if from != to {
+                content.push_str("\n");
+                content.push_str(&agents::prompt::model_changed_line(&from, &to));
+            }
+        }
+    }
     log.append(EventKind::ContextInjected {
-        surface,
+        surface: SurfaceOp::Append,
         source: ContextSource::RuntimeContext,
         content,
     });
+    true
+}
+
+/// Port plan 3.2: when the session's folder is gone, fall back to the one it
+/// was created in and tell the model, in dsh's words. `Ok(true)` when it
+/// moved, `Ok(false)` when nothing was wrong, `Err` when neither folder
+/// exists — the turn cannot run anywhere it was meant to.
+fn recover_cwd(log: &mut SessionLog) -> Result<bool, String> {
+    let Some(current) = log.cwd() else { return Ok(false) };
+    if current.is_dir() {
+        return Ok(false);
+    }
+    match log.original_cwd() {
+        Some(original) if original != current && original.is_dir() => {
+            log.append(EventKind::WorkingDirChanged { cwd: original.clone(), previous: Some(current.clone()) });
+            log.append(EventKind::ContextInjected {
+                surface: SurfaceOp::Append,
+                source: ContextSource::ToolNotice,
+                content: format!(
+                    "The working directory {} is unavailable. The working directory is now {}.",
+                    current.display(),
+                    original.display()
+                ),
+            });
+            if let Err(e) = sessions_store::flush(log) {
+                warn!(error = %e, session_id = log.id, "flush session (cwd fallback) failed");
+            }
+            Ok(true)
+        }
+        _ => Err(format!(
+            "session {}: its working directory {} no longer exists, and neither does the one it was \
+             created in — move it to another folder (session menu › Move to folder…) and send again",
+            log.id,
+            current.display()
+        )),
+    }
+}
+
+/// `sica-settings/prompt.toml`: opt-in prompt sections, re-read per
+/// request so a change applies without a restart. Absent or malformed
+/// means everything off.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct PromptSettings {
+    /// dsh's progress-update section (port plan 2.8).
+    progress_updates: bool,
+}
+
+fn prompt_settings() -> PromptSettings {
+    std::fs::read_to_string(sica_core::paths::settings_dir().join("prompt.toml"))
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Bring the plan-mode context in line with the mode (dsh port plan 2.3).
+///
+/// The policy is appended the first time plan mode is entered and stays in
+/// the history from then on; a switch appends one status line. Nothing in
+/// the system prompt changes, so the cached prefix survives a switch. A
+/// compaction that folded the policy away while plan mode is on gets the
+/// policy and the current status back together. A session that was never
+/// in plan mode carries neither. Returns `true` when anything landed.
+fn reconcile_plan_context(log: &mut SessionLog, active: bool) -> bool {
+    use agents::prompt::{PLAN_ACTIVE, PLAN_INACTIVE, PLAN_POLICY_INTRO};
+    let entries = log.derive_surface();
+    let policy_in_view = entries.iter().any(|e| matches!(e.context, Some(ContextSource::PlanPolicy)));
+    let status_in_view = entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e.context, Some(ContextSource::PlanStatus)))
+        .map(|e| e.message.content.contains(PLAN_ACTIVE));
+    let mut landed = false;
+    if active && !policy_in_view {
+        log.append(EventKind::ContextInjected {
+            surface: SurfaceOp::Append,
+            source: ContextSource::PlanPolicy,
+            content: format!("{PLAN_POLICY_INTRO}\n\n{}", plan_policy_text().trim()),
+        });
+        landed = true;
+    }
+    // With the policy out of view and the mode off, a status line would
+    // talk about instructions the model cannot see.
+    if !active && !policy_in_view {
+        return landed;
+    }
+    if landed || status_in_view != Some(active) {
+        log.append(EventKind::ContextInjected {
+            surface: SurfaceOp::Append,
+            source: ContextSource::PlanStatus,
+            content: if active { PLAN_ACTIVE } else { PLAN_INACTIVE }.into(),
+        });
+        landed = true;
+    }
+    landed
+}
+
+/// The permission mode the log last recorded, for the paths that rebuild
+/// the runtime context without the hub's map at hand.
+fn logged_permission(log: &SessionLog) -> PermissionMode {
+    log.events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.kind {
+            EventKind::PermissionMode { mode } => Some(*mode),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn human_elapsed(secs: i64) -> String {
@@ -4803,6 +5170,32 @@ async fn compact_session(
         after.extend_from_slice(&snapshot[split..]);
         agents::compact::approx_total(&after)
     };
+    // The shrink check (port plan 2.6): a checkpoint that is not smaller
+    // than the span it replaces frees nothing, and keeping it would only
+    // trade the model's own words for a paraphrase.
+    let folded_tokens = agents::compact::approx_total(&snapshot[..split]);
+    let summary_tokens = agents::compact::approx_total(&[Message::system(content.clone())]);
+    if !agents::compact::shrinks(summary_tokens, folded_tokens) {
+        warn!(session_id, summary_tokens, folded_tokens, "compaction summary is not smaller than its span");
+        events.emit(Event::LogLine {
+            level: "WARN".into(),
+            message: format!(
+                "context: compression failed — the summary ({summary_tokens} tokens) is not \
+                 smaller than the {folded_tokens} tokens it would replace; falling back to \
+                 trimming the oldest messages"
+            ),
+        });
+        crate::incident::outside_turn(
+            idealist::TriggerOrigin::Other,
+            "compact::shrink_check",
+            format!(
+                "session {session_id}: compaction summary of {summary_tokens} tokens did not \
+                 shrink the {folded_tokens}-token span it would replace"
+            ),
+        );
+        failed(events);
+        return false;
+    }
     {
         let mut g = sessions.lock().await;
         let Some(log) = g.get_mut(&session_id) else {
@@ -5405,17 +5798,64 @@ async fn reattach_after_compaction(
     let block = long_term_block(store, &cwd);
     let mut g = sessions.lock().await;
     let Some(log) = g.get_mut(&session_id) else { return };
-    if !reattach_memory(log, block.as_deref()) {
+    let memory = reattach_memory(log, block.as_deref());
+    let todos = reattach_todos(log);
+    if !memory && !todos {
         return;
     }
     if let Err(e) = sessions_store::flush(log) {
         warn!(error = %e, session_id, "flush session (after memory re-attach) failed");
     }
     drop(g);
+    let what = match (memory, todos) {
+        (true, true) => "memory and the todo list",
+        (true, false) => "memory",
+        _ => "the todo list",
+    };
     events.emit(Event::LogLine {
         level:   "INFO".into(),
-        message: "context: memory re-attached after compaction".into(),
+        message: format!("context: {what} re-attached after compaction"),
     });
+}
+
+/// After a compaction, the open todo list goes back in front of the model
+/// (long-session plan A3): the call that wrote it was folded into the
+/// summary, and the directive tells the summariser not to restate it.
+/// Only a list with something still open; a finished one has done its job.
+fn reattach_todos(log: &mut SessionLog) -> bool {
+    use sica_core::project::{Projection, TodoProgress};
+    let st = TodoProgress::fold(&log.events);
+    if !st.open() {
+        return false;
+    }
+    log.append(EventKind::ContextInjected {
+        surface: SurfaceOp::Append,
+        source: ContextSource::TodoReminder,
+        content: format!(
+            "{}\n{}",
+            agents::control::TODO_REATTACH_HEADER,
+            agents::control::render_todo_lines(&st.items)
+        ),
+    });
+    true
+}
+
+/// The stale-todo reminder (dsh port plan 2.4): an open list that has gone
+/// [`agents::control::TODO_REMINDER_AFTER`] assistant messages without a
+/// `todo-write` is put back in front of the model with dsh's guidance.
+/// Checked at the pre-hop boundary, so it lands right before a request.
+fn remind_stale_todos(log: &mut SessionLog) -> bool {
+    use sica_core::project::{Projection, TodoProgress};
+    let st = TodoProgress::fold(&log.events);
+    if !st.open() || st.since < agents::control::TODO_REMINDER_AFTER {
+        return false;
+    }
+    log.append(EventKind::ContextInjected {
+        surface: SurfaceOp::Append,
+        source: ContextSource::TodoReminder,
+        content: agents::control::todo_reminder(&st.items),
+    });
+    true
 }
 
 fn schedule_dump(r: &sica_core::project::ScheduleRecord) -> protocol::ScheduleDump {
@@ -5684,12 +6124,31 @@ async fn build_history(
     skills: &SkillRegistry,
     mode: protocol::ToolMode,
     model: &str,
-    plan_policy: Option<String>,
+    plan_active: bool,
     persona: Option<&str>,
 ) -> Result<Option<WireHistory>, agents::prompt::PromptError> {
     let (entries, cwd) = {
-        let g = sessions.lock().await;
-        let Some(log) = g.get(&session_id) else { return Ok(None) };
+        let mut g = sessions.lock().await;
+        let Some(log) = g.get_mut(&session_id) else { return Ok(None) };
+        // The context the request must carry, put back if it is not in
+        // view: after a compaction folded it, or a plan-mode switch since
+        // the last hop (`exit-plan-mode` lands mid-turn). Both append, so
+        // nothing already sent changes.
+        let mut landed = reconcile_plan_context(log, plan_active);
+        landed |= remind_stale_todos(log);
+        if !log
+            .derive_surface()
+            .iter()
+            .any(|e| matches!(e.context, Some(ContextSource::RuntimeContext)))
+        {
+            let perm = logged_permission(log);
+            landed |= append_runtime_context(log, model, perm);
+        }
+        if landed {
+            if let Err(e) = sessions_store::flush(log) {
+                warn!(error = %e, session_id, "flush session (context re-attach) failed");
+            }
+        }
         (log.derive_surface(), log.cwd())
     };
     let cwd = cwd.unwrap_or_else(sica_core::paths::working_dir);
@@ -5699,7 +6158,6 @@ async fn build_history(
         skills,
         mode,
         model,
-        plan_policy.as_deref(),
         persona,
         &cwd,
     )?;
@@ -5753,7 +6211,6 @@ fn build_wire_history(
     skills: &SkillRegistry,
     mode: protocol::ToolMode,
     model: &str,
-    plan_policy: Option<&str>,
     persona: Option<&str>,
     cwd: &Path,
 ) -> Result<WireHistory, agents::prompt::PromptError> {
@@ -5764,9 +6221,13 @@ fn build_wire_history(
         mem.push_str("\n\n");
         mem.push_str(&lessons);
     }
+    if prompt_settings().progress_updates {
+        mem.push_str("\n\n");
+        mem.push_str(agents::prompt::PROGRESS_UPDATES);
+    }
     let vars = agents::prompt::standard_vars_in(model, cwd);
     let rendered =
-        agents::prompt::for_main_agent(&mem, skills, mode, &vars, plan_policy, persona)?;
+        agents::prompt::for_main_agent(&mem, skills, mode, &vars, persona)?;
     let tools_json = tools_for(skills, mode);
 
     let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
@@ -6073,7 +6534,7 @@ mod tests {
     #[test]
     fn a_rewind_keeps_this_turn_s_runtime_context_ahead_of_the_prompt() {
         let mut log = SessionLog::new(1, "t");
-        append_runtime_context(&mut log, "m1", PermissionMode::default(), false);
+        append_runtime_context(&mut log, "m1", PermissionMode::default());
         let edited = log.append(EventKind::UserMessage {
             surface: SurfaceOp::Append,
             content: "first draft".into(),
@@ -6088,7 +6549,7 @@ mod tests {
 
         // What `start_turn` does for `rewind: Some(edited)`.
         log.append(EventKind::Rewind { start_seq: edited, end_seq: log.last_seq() });
-        append_runtime_context(&mut log, "m1", PermissionMode::default(), false);
+        append_runtime_context(&mut log, "m1", PermissionMode::default());
         log.append(EventKind::UserMessage {
             surface: SurfaceOp::Append,
             content: "second draft".into(),
@@ -6117,7 +6578,7 @@ mod tests {
                 tool_call_id: Some("c1".into()),
             },
         ];
-        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Text, "test", None, None, &sica_core::paths::working_dir()).unwrap().messages;
+        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Text, "test", None, &sica_core::paths::working_dir()).unwrap().messages;
         // memory.md may or may not exist on this machine; look at the tail.
         let n = wire.len();
         assert_eq!(wire[n - 2].role, "user");
@@ -6137,7 +6598,7 @@ mod tests {
             Message::user("continue"),
         ];
         for native in [protocol::ToolMode::Text, protocol::ToolMode::Native] {
-            let wire = build_wire_history(&msgs, &registry(), native, "test", None, None, &sica_core::paths::working_dir())
+            let wire = build_wire_history(&msgs, &registry(), native, "test", None, &sica_core::paths::working_dir())
                 .unwrap()
                 .messages;
             assert!(
@@ -6174,7 +6635,7 @@ mod tests {
                 tool_call_id: Some("c1".into()),
             },
         ];
-        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Native, "test", None, None, &sica_core::paths::working_dir()).unwrap().messages;
+        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Native, "test", None, &sica_core::paths::working_dir()).unwrap().messages;
         let n = wire.len();
         assert_eq!(wire[n - 2].role, "assistant");
         assert!(wire[n - 2].tool_calls.is_some());
@@ -6188,7 +6649,7 @@ mod tests {
             "look",
             vec![UserImage { mime: "image/png".into(), data_base64: "AAAA".into(), ..Default::default() }],
         )];
-        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Text, "test", None, None, &sica_core::paths::working_dir()).unwrap().messages;
+        let wire = build_wire_history(&msgs, &registry(), protocol::ToolMode::Text, "test", None, &sica_core::paths::working_dir()).unwrap().messages;
         let last = wire.last().unwrap();
         match &last.content {
             ChatContent::Parts(parts) => {
@@ -6201,8 +6662,8 @@ mod tests {
 
     #[test]
     fn wire_history_native_keeps_memory_and_drops_catalogue() {
-        let wire_text = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Text, "test", None, None, &sica_core::paths::working_dir()).unwrap();
-        let wire_native = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Native, "test", None, None, &sica_core::paths::working_dir()).unwrap();
+        let wire_text = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Text, "test", None, &sica_core::paths::working_dir()).unwrap();
+        let wire_native = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Native, "test", None, &sica_core::paths::working_dir()).unwrap();
         let sys_native = &wire_native.system_body;
         assert!(sys_native.contains(agents::prompt::NATIVE_IDENTITY), "{sys_native}");
         assert!(!sys_native.contains("## Loaded skills"), "tools array carries the catalogue");
@@ -6213,38 +6674,212 @@ mod tests {
 
     #[test]
     fn wire_history_breakdown_covers_all_three_parts() {
-        let wh = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Text, "test", None, None, &sica_core::paths::working_dir()).unwrap();
+        let wh = build_wire_history(&[Message::user("hi")], &registry(), protocol::ToolMode::Text, "test", None, &sica_core::paths::working_dir()).unwrap();
         assert!(wh.breakdown.history >= 5, "user message priced");
         assert_eq!(wh.breakdown.tools, 0, "text protocol sends no tools array");
         assert!(wh.envelope != 0);
     }
 
+    /// The point of port plan 2.1–2.3: what a turn sent is a prefix of what
+    /// the next turn sends, plan-mode switch included, so the server's
+    /// prompt cache covers everything already sent.
+    /// Port plan 3.2: a vanished folder falls back to the original, once,
+    /// with dsh's notice; with both gone the turn is refused.
     #[test]
-    fn runtime_snapshot_shadows_its_predecessor() {
+    fn a_vanished_folder_falls_back_to_the_original() {
+        let root = std::env::temp_dir().join(format!("sica-cwd-{}", std::process::id()));
+        let original = root.join("original");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&original).unwrap();
+        let mut log = SessionLog::new_in(1, "t", Some(original.clone()));
+        log.append(EventKind::WorkingDirChanged { cwd: moved.clone(), previous: Some(original.clone()) });
+        assert_eq!(log.cwd(), Some(moved.clone()));
+
+        assert_eq!(recover_cwd(&mut log), Ok(true));
+        assert_eq!(log.cwd(), Some(original.clone()));
+        let notice = log.events.iter().rev().find_map(|e| match &e.kind {
+            EventKind::ContextInjected { source: ContextSource::ToolNotice, content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            notice.unwrap(),
+            format!(
+                "The working directory {} is unavailable. The working directory is now {}.",
+                moved.display(),
+                original.display()
+            )
+        );
+        assert_eq!(recover_cwd(&mut log), Ok(false), "said once");
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(recover_cwd(&mut log).is_err(), "both gone");
+    }
+
+    #[test]
+    fn each_request_begins_with_the_previous_one() {
         let mut log = SessionLog::new(1, "t");
-        append_runtime_context(&mut log, "test-model", PermissionMode::WorkspaceWrite, false);
+        let mut sent: Vec<Vec<ChatMessage>> = Vec::new();
+        for (turn, plan) in [(1, false), (2, true), (3, false), (4, false)] {
+            // What `start_turn` does, then the reply.
+            append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite);
+            reconcile_plan_context(&mut log, plan);
+            log.append(EventKind::UserMessage {
+                surface: SurfaceOp::Append,
+                content: format!("question {turn}"),
+                images: Vec::new(),
+            });
+            let messages: Vec<Message> = log.derive_surface().into_iter().map(|e| e.message).collect();
+            let wh = build_wire_history(
+                &messages, &registry(), protocol::ToolMode::Text, "m", None, &sica_core::paths::working_dir(),
+            )
+            .unwrap();
+            sent.push(wh.messages);
+            log.append(EventKind::AssistantMessage {
+                surface: SurfaceOp::Append,
+                content: format!("answer {turn}"),
+                reasoning: None,
+                tool_calls: None,
+            });
+        }
+        let text = |m: &ChatMessage| (m.role.clone(), m.content.text());
+        for pair in sent.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            assert!(after.len() > before.len());
+            for (i, m) in before.iter().enumerate() {
+                assert_eq!(text(m), text(&after[i]), "message {i} changed between turns");
+            }
+        }
+    }
+
+    /// Port plan 2.4: an open list unchanged for the interval is put back
+    /// once; the reminder restarts the count, and so does a write.
+    #[test]
+    fn a_stale_open_todo_list_is_reminded_once_per_interval() {
+        use protocol::{TodoItem, TodoStatus};
+        let mut log = SessionLog::new(1, "t");
+        let reply = |log: &mut SessionLog| {
+            log.append(EventKind::AssistantMessage {
+                surface: SurfaceOp::Append,
+                content: "working".into(),
+                reasoning: None,
+                tool_calls: None,
+            });
+        };
+        let item = |c: &str, s: TodoStatus| TodoItem { content: c.into(), status: s };
+        log.append(EventKind::TodoWrite {
+            items: vec![item("read", TodoStatus::Completed), item("fix", TodoStatus::InProgress)],
+        });
+        for _ in 0..agents::control::TODO_REMINDER_AFTER - 1 {
+            reply(&mut log);
+        }
+        assert!(!remind_stale_todos(&mut log), "one message short");
+        reply(&mut log);
+        assert!(remind_stale_todos(&mut log));
+        assert!(!remind_stale_todos(&mut log), "the reminder restarts the count");
+        let text = log.derive_surface().last().unwrap().message.content.clone();
+        assert!(text.starts_with(agents::control::TODO_REMINDER_GUIDANCE));
+        assert!(text.contains("2. [in_progress] \"fix\""), "{text}");
+
+        // A finished list is never reminded, however long it sat.
+        log.append(EventKind::TodoWrite { items: vec![item("fix", TodoStatus::Completed)] });
+        for _ in 0..agents::control::TODO_REMINDER_AFTER * 2 {
+            reply(&mut log);
+        }
+        assert!(!remind_stale_todos(&mut log));
+        assert!(!reattach_todos(&mut log), "nothing open to re-attach");
+
+        // Long-session plan A3: an open list comes back after a compaction.
+        log.append(EventKind::TodoWrite { items: vec![item("ship", TodoStatus::Pending)] });
+        assert!(reattach_todos(&mut log));
+        let text = log.derive_surface().last().unwrap().message.content.clone();
+        assert!(text.starts_with(agents::control::TODO_REATTACH_HEADER), "{text}");
+    }
+
+    /// Port plan 2.1: unchanged facts append nothing; a change appends,
+    /// with the later header, and never rewrites the earlier snapshot.
+    #[test]
+    fn runtime_snapshot_appends_only_on_change() {
+        let mut log = SessionLog::new(1, "t");
+        assert!(append_runtime_context(&mut log, "test-model", PermissionMode::WorkspaceWrite));
+        let first = log.last_seq();
         log.append(EventKind::UserMessage {
             surface: SurfaceOp::Append,
             content: "hi".into(),
             images: Vec::new(),
         });
-        append_runtime_context(&mut log, "test-model", PermissionMode::WorkspaceWrite, false);
+        assert!(
+            !append_runtime_context(&mut log, "test-model", PermissionMode::WorkspaceWrite),
+            "nothing changed and the clock is fresh"
+        );
+        assert!(append_runtime_context(&mut log, "other-model", PermissionMode::WorkspaceWrite));
         let entries = log.derive_surface();
         let snaps: Vec<_> = entries
             .iter()
             .filter(|e| matches!(e.context, Some(ContextSource::RuntimeContext)))
             .collect();
-        assert_eq!(snaps.len(), 1, "one snapshot is ever model-visible");
-        assert!(snaps[0].message.content.contains("Model: test-model"));
+        assert_eq!(snaps.len(), 2, "the earlier snapshot stays where it was");
+        assert_eq!(snaps[0].seq, first);
         assert!(snaps[0].message.content.starts_with(agents::prompt::RUNTIME_CONTEXT_HEADER));
-        // It landed where the first one stood — before the user message.
-        assert_eq!(entries.last().unwrap().message.content, "hi");
+        assert!(snaps[1].message.content.starts_with(agents::prompt::RUNTIME_CONTEXT_LATER));
+        assert!(snaps[1].message.content.contains("Model: other-model"));
+        assert!(
+            snaps[1].message.content.contains(
+                "[model changed: assistant turns above this point were generated by test-model; \
+                 the session continues with other-model]"
+            ),
+            "{}",
+            snaps[1].message.content
+        );
+        assert!(snaps[1].message.content.contains("Current working directory: \""));
+        assert_eq!(entries.last().unwrap().seq, snaps[1].seq, "appended at the tail");
+    }
+
+    /// The clock alone appends a snapshot once it is ten minutes old.
+    #[test]
+    fn a_stale_clock_appends_a_fresh_snapshot() {
+        let mut log = SessionLog::new(1, "t");
+        append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite);
+        let last = log.events.len() - 1;
+        log.events[last].ts -= agents::prompt::CLOCK_REFRESH_MS + 1;
+        assert!(append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite));
+    }
+
+    /// Port plan 2.3: the policy lands once, a switch appends a status
+    /// line, and the system prompt is never involved.
+    #[test]
+    fn plan_mode_appends_its_policy_once_and_a_status_per_switch() {
+        use agents::prompt::{PLAN_ACTIVE, PLAN_INACTIVE};
+        let mut log = SessionLog::new(1, "t");
+        assert!(!reconcile_plan_context(&mut log, false), "never in plan mode: nothing");
+        assert!(reconcile_plan_context(&mut log, true));
+        assert!(!reconcile_plan_context(&mut log, true), "no change, no row");
+        assert!(reconcile_plan_context(&mut log, false));
+        assert!(reconcile_plan_context(&mut log, true));
+        let rows: Vec<(ContextSource, String)> = log
+            .derive_surface()
+            .iter()
+            .filter_map(|e| e.context.clone().map(|c| (c, e.message.content.clone())))
+            .collect();
+        let kinds: Vec<&ContextSource> = rows.iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &ContextSource::PlanPolicy,
+                &ContextSource::PlanStatus,
+                &ContextSource::PlanStatus,
+                &ContextSource::PlanStatus,
+            ]
+        );
+        assert!(rows[0].1.starts_with(agents::prompt::PLAN_POLICY_INTRO));
+        assert!(rows[1].1.contains(PLAN_ACTIVE));
+        assert!(rows[2].1.contains(PLAN_INACTIVE));
+        assert!(rows[3].1.contains(PLAN_ACTIVE));
     }
 
     #[test]
     fn runtime_snapshot_after_compaction_appends_fresh() {
         let mut log = SessionLog::new(1, "t");
-        append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite, false); // seq 2
+        append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite); // seq 2
         log.append(EventKind::UserMessage { surface: SurfaceOp::Append, content: "u1".into(), images: Vec::new() });
         log.append(EventKind::AssistantMessage { surface: SurfaceOp::Append, content: "a1".into(), reasoning: None, tool_calls: None });
         // Compaction shadows the snapshot along with the early messages.
@@ -6257,7 +6892,7 @@ mod tests {
             before_tokens: 0,
             after_tokens: 0,
         });
-        append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite, false);
+        append_runtime_context(&mut log, "m", PermissionMode::WorkspaceWrite);
         let after = log.derive_surface();
         let snaps: Vec<_> = after
             .iter()
@@ -6556,12 +7191,16 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Event::TodosChanged { session_id: 1, .. })));
         assert!(evs.iter().any(|e| matches!(e, Event::ToolCallFinished { ok: true, .. })));
         drop(evs);
-        let bad = serde_json::json!({"items": "[]"});
+        let bad = serde_json::json!({"items": "[{\"content\": \"\", \"status\": \"pending\"}]"});
         let (out, _) = cs.handle_control(&sessions, "todo-write", &bad, "", "", 1, 0, &cancel).await;
         assert!(!out.ok);
+        // An empty list clears it (port plan 2.4).
+        let clear = serde_json::json!({"items": "[]"});
+        let (out, _) = cs.handle_control(&sessions, "todo-write", &clear, "", "", 1, 0, &cancel).await;
+        assert!(out.ok, "{}", out.summary);
         let g = sessions.lock().await;
         let todos = g[&1].events.iter().filter(|e| matches!(e.kind, EventKind::TodoWrite { .. })).count();
-        assert_eq!(todos, 1);
+        assert_eq!(todos, 2);
     }
 
     // ---- Memory (v32) ----
@@ -7004,6 +7643,28 @@ BE A REVIEWER
         let (tx, rx) = mpsc::unbounded_channel();
         let hub = ChatHub::new(tx, Arc::new(SkillRegistry::new()), None);
         (hub, rx)
+    }
+
+    /// Port plan 3.4: a session with a turn running is not archived behind
+    /// its back; asked to stop, it is; and an archive can be undone.
+    #[tokio::test]
+    async fn archive_refuses_running_work_unless_asked_to_stop_it() {
+        let (hub, _) = hub();
+        hub.sessions.lock().await.insert(201, SessionLog::new(201, "Busy"));
+        let token = tokio_util::sync::CancellationToken::new();
+        hub.active_turns.lock().await.insert(201, (1, token.clone()));
+
+        let refused = hub.archive_session(201, false).await.unwrap_err();
+        assert!(refused.contains("a turn"), "{refused}");
+        assert!(hub.list_archived().await.is_empty());
+
+        hub.archive_session(201, true).await.unwrap();
+        assert!(token.is_cancelled(), "the turn was stopped through its normal path");
+        assert_eq!(hub.list_archived().await.len(), 1);
+
+        assert!(hub.unarchive_session(201).await);
+        assert!(hub.list_archived().await.is_empty());
+        assert!(hub.list_sessions().await.iter().any(|s| s.id == 201));
     }
 
     /// Search reads the derived surface, so it finds what was said and

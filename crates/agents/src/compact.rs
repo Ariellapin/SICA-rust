@@ -140,6 +140,8 @@ error strings, URLs. Never paraphrase them.
 - Capture corrections the user made and decisions taken, with their reasons.
 - If an earlier checkpoint summary appears in the conversation, consolidate \
 it into this one rather than mentioning it.
+- If a todo list was in use, do not restate it; it is re-attached after this \
+checkpoint.
 - Do not mention that the conversation is being summarized or compressed.
 - Do not call any tools. Do not address the user. Output only the eight \
 sections.";
@@ -239,24 +241,16 @@ pub async fn summarize_fold(
     folded: Vec<ChatMessage>,
     cancel: Option<CancellationToken>,
 ) -> Option<String> {
-    let mut messages: Vec<ChatMessage> = Vec::with_capacity(system_wire.len() + folded.len() + 1);
-    messages.extend_from_slice(system_wire);
-    messages.extend(folded);
-    messages.push(ChatMessage::text("user", COMPACTION_INSTRUCTION));
-
-    // Per-message excerpt guard: one pathological entry must not crowd out
-    // the rest of the fold. (The directive itself is exempt.)
-    let folded_count = messages.len().saturating_sub(system_wire.len() + 1);
-    for m in messages.iter_mut().skip(system_wire.len()).take(folded_count) {
-        let text = m.content.text();
-        if text.len() > MAX_EXCERPT_CHARS {
-            m.content = llm::client::ChatContent::Text(excerpt(&text, MAX_EXCERPT_CHARS));
-        }
-    }
+    let messages = fold_request(system_wire, folded, policy.handoff);
 
     let mut summarizer = client.clone();
-    if summarizer.max_tokens.is_none() || summarizer.max_tokens.unwrap_or(0) < policy.max_tokens {
-        summarizer.max_tokens = Some(policy.max_tokens);
+    let cap = if client.thinking {
+        policy.max_tokens.saturating_add(policy.max_tokens / 100 * REASONING_ROOM_PCT)
+    } else {
+        policy.max_tokens
+    };
+    if summarizer.max_tokens.is_none() || summarizer.max_tokens.unwrap_or(0) < cap {
+        summarizer.max_tokens = Some(cap);
     }
 
     for attempt in 0..=policy.retries {
@@ -288,6 +282,70 @@ pub fn summary_message(summary: &str) -> String {
     format!(
         "{SUMMARY_PREFIX}\n\n{SUMMARY_PREAMBLE}\n\n<compacted-summary>\n{summary}\n</compacted-summary>"
     )
+}
+
+/// The summariser's request: the system prompt, the folded messages and the
+/// directive.
+///
+/// Per-message excerpt guard: one pathological entry must not crowd out
+/// the rest of the fold. (The directive itself is exempt.) So is an earlier
+/// checkpoint (long-session plan A1): the directive asks for it to be
+/// consolidated, which only works when the whole of it is there, and
+/// `clean` already capped it at [`MAX_SUMMARY_CHARS`].
+fn fold_request(system_wire: &[ChatMessage], folded: Vec<ChatMessage>, handoff: bool) -> Vec<ChatMessage> {
+    let mut messages: Vec<ChatMessage> = Vec::with_capacity(system_wire.len() + folded.len() + 1);
+    messages.extend_from_slice(system_wire);
+    for mut m in folded {
+        let text = m.content.text();
+        if text.len() > MAX_EXCERPT_CHARS && !is_checkpoint(&text) {
+            m.content = llm::client::ChatContent::Text(excerpt(&text, MAX_EXCERPT_CHARS));
+        }
+        messages.push(m);
+    }
+    messages.push(ChatMessage::text(
+        "user",
+        if handoff { HANDOFF_INSTRUCTION } else { COMPACTION_INSTRUCTION },
+    ));
+    messages
+}
+
+/// dsh's current compaction directive (`packages/compaction/compaction-basic/
+/// src/summarizer.ts`), which replaced the eight sections there (R3). Offered
+/// as the second arm of an A/B (`CompactPolicy::handoff`) rather than as the
+/// default, because dsh gave no reason for the change and the sections were
+/// chosen here for a small model that drops what it is not asked for.
+pub const HANDOFF_INSTRUCTION: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. \
+Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+
+- Output only the checkpoint text: do not call any tool.
+- If the conversation contains an earlier <compacted-summary> block, preserve facts that are \
+still true and merge newer information into this summary instead of copying it forward.
+- If a todo list was in use, do not restate it; it is re-attached after this checkpoint.
+";
+
+/// Share of the summary's completion cap added for reasoning when the model
+/// thinks: reasoning tokens count against `max_tokens`, so without the
+/// room a thinking model's summary truncates and fails closed (port plan
+/// 2.6).
+pub const REASONING_ROOM_PCT: u32 = 50;
+
+/// Whether a framed summary is a compaction at all: one that is not smaller
+/// than the span it replaces frees nothing (dsh's shrink check, plan 2.6).
+pub fn shrinks(summary_tokens: u32, folded_tokens: u32) -> bool {
+    summary_tokens < folded_tokens
+}
+
+/// Whether a message is a compaction checkpoint ([`summary_message`]).
+pub fn is_checkpoint(text: &str) -> bool {
+    text.starts_with(protocol::CONTEXT_SUMMARY_PREFIX)
 }
 
 /// Middle-truncate so both the head and the tail of a long message survive —
@@ -390,6 +448,7 @@ mod tests {
         retain_pct:    16,
         max_tokens:    8192,
         retries:       1,
+        handoff:       false,
     };
 
     #[test]
@@ -520,6 +579,30 @@ mod tests {
         }
         assert!(COMPACTION_INSTRUCTION.contains("(none)"));
         assert!(COMPACTION_INSTRUCTION.contains("Do not call any tools"));
+    }
+
+    /// Long-session plan A1: an earlier checkpoint reaches the summariser
+    /// whole, while a huge tool result is still excerpted.
+    #[test]
+    fn the_previous_checkpoint_is_folded_whole() {
+        let checkpoint = summary_message(&"s".repeat(7_900));
+        let big = format!("START{}END", "r".repeat(200_000));
+        let sys = vec![ChatMessage::text("system", "sys")];
+        let req = fold_request(&sys, vec![ChatMessage::text("user", &checkpoint), ChatMessage::text("tool", &big)], false);
+        assert_eq!(req.len(), 4);
+        assert_eq!(req[1].content.text(), checkpoint, "intact");
+        let cut = req[2].content.text();
+        assert!(cut.len() < 3_000 && cut.starts_with("START") && cut.ends_with("END"), "{}", cut.len());
+        assert_eq!(req[3].content.text(), COMPACTION_INSTRUCTION);
+        let handoff = fold_request(&sys, Vec::new(), true);
+        assert_eq!(handoff.last().unwrap().content.text(), HANDOFF_INSTRUCTION);
+    }
+
+    #[test]
+    fn a_summary_that_frees_nothing_is_not_a_compaction() {
+        assert!(shrinks(900, 4_000));
+        assert!(!shrinks(4_000, 4_000));
+        assert!(!shrinks(5_000, 4_000));
     }
 
     #[test]

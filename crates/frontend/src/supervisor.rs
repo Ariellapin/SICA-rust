@@ -128,6 +128,7 @@ pub enum UiEvent {
     SessionList { sessions: Vec<SessionMeta> },
     /// Content-search hits for the sidebar's search field.
     SessionSearch { hits: Vec<protocol::SessionHit> },
+    ArchivedSessions { sessions: Vec<SessionMeta> },
     /// Folded session projections (§3.3) — the header's stats line and
     /// the sidebar's turn outline.
     SessionStats {

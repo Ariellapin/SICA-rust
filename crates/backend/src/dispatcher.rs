@@ -72,6 +72,10 @@ pub async fn handle(
             chat.delete_session(session_id).await;
             Response::Ok
         }
+        Request::SetSessionFolder { session_id, cwd } => match chat.set_session_folder(session_id, cwd).await {
+            Ok(()) => Response::Ok,
+            Err(message) => Response::Error { message },
+        },
         Request::RenameSession { session_id, title } => {
             if chat.rename_session(session_id, &title).await {
                 Response::Ok
@@ -81,19 +85,34 @@ pub async fn handle(
                 }
             }
         }
-        Request::ForkSession { session_id } => match chat.fork_session(session_id).await {
-            Some(id) => Response::SessionCreated { id },
-            None => Response::Error {
-                message: format!("session {session_id} has no completed turn to fork"),
-            },
-        },
-        Request::ArchiveSession { session_id } => {
-            chat.archive_session(session_id).await;
-            // Archived is ended: investigate what went wrong in it now
-            // rather than waiting out the idle timer.
-            crate::investigate::session_archived(session_id);
-            Response::Ok
+        Request::ForkSession { session_id, before_seq } => {
+            match chat.fork_session(session_id, before_seq).await {
+                Some(id) => Response::SessionCreated { id },
+                None => Response::Error {
+                    message: match before_seq {
+                        Some(seq) => format!("session {session_id} has no user message at seq {seq} to fork before"),
+                        None => format!("session {session_id} has no completed turn to fork"),
+                    },
+                },
+            }
         }
+        Request::ArchiveSession { session_id, stop } => match chat.archive_session(session_id, stop).await {
+            Ok(()) => {
+                // Archived is ended: investigate what went wrong in it now
+                // rather than waiting out the idle timer.
+                crate::investigate::session_archived(session_id);
+                Response::Ok
+            }
+            Err(message) => Response::Error { message },
+        },
+        Request::UnarchiveSession { session_id } => {
+            if chat.unarchive_session(session_id).await {
+                Response::Ok
+            } else {
+                Response::Error { message: format!("session {session_id} not found") }
+            }
+        }
+        Request::ListArchivedSessions => Response::ArchivedSessions { sessions: chat.list_archived().await },
         Request::SearchSessions { query } => Response::SessionSearch {
             hits: chat.search_sessions(&query).await,
         },

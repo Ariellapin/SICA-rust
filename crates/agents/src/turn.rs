@@ -72,6 +72,9 @@ pub struct TurnOutput {
     /// Milliseconds from the request going out to the first streamed token.
     /// `None` when the stream carried nothing at all.
     pub ttft_ms:       Option<u64>,
+    /// Milliseconds from the request going out to the stream's end: the
+    /// model's whole time on this hop, prompt evaluation included.
+    pub model_ms:      u64,
     /// Transport / server failure that ended the stream early (HTTP error,
     /// connection reset, SSE decode failure). `None` on a clean finish and
     /// on user interrupt. The caller decides whether it is retryable — a
@@ -186,6 +189,7 @@ pub async fn run_turn(
         }
     }
 
+    let model_ms = request_sent.elapsed().as_millis() as u64;
     if interrupted {
         final_reason = "interrupted".into();
         // Drop the receiver so the stream task's `tx.send` returns Err and it
@@ -266,6 +270,7 @@ pub async fn run_turn(
         used_tokens:   final_used,
         usage,
         ttft_ms:       ttft.map(|d| d.as_millis() as u64),
+        model_ms,
         error,
     }
 }

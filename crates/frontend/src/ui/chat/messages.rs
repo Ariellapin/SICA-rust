@@ -83,11 +83,17 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
             }
             for i in hidden..app.chat.turns.len() {
+                if app.chat.inherited_divider == Some(i) {
+                    inherited_divider(ui, &t);
+                }
                 if let Some(notice) = app.chat.turns[i].notice.clone() {
                     draw_marker(app, ui, i, &notice);
                     continue;
                 }
                 draw_turn(app, ui, i, &mut assistant_rects, selected, &t);
+            }
+            if app.chat.inherited_divider == Some(app.chat.turns.len()) {
+                inherited_divider(ui, &t);
             }
             ui.add_space(24.0);
         });
@@ -253,6 +259,7 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
     let text_w = (max_w - 2.0 * BUBBLE_PAD_X).max(80.0);
     let mut bubble = Rect::NOTHING;
     let mut open_editor = false;
+    let mut fork_before: Option<u64> = None;
     ui.allocate_ui_with_layout(
         Vec2::new(avail, 0.0),
         Layout::right_to_left(Align::Min),
@@ -303,15 +310,35 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
                 open_editor = kit::icon_button(ui, Icon::Edit, 28.0)
                     .on_hover_text("Edit this prompt and run again")
                     .clicked();
+                // Fork just before this message (port plan 3.1): the new
+                // session has everything above it, and this prompt is
+                // back in the composer to send or change.
+                if kit::icon_button(ui, Icon::Branch, 28.0)
+                    .on_hover_text("Fork from here: a new session with the history above this message")
+                    .clicked()
+                {
+                    fork_before = app.chat.turns[i].user_seq;
+                }
             }
         },
     );
     if bubble.is_positive() {
         let hit = Rect::from_min_max(
-            Pos2::new(bubble.min.x - 40.0, bubble.min.y),
+            Pos2::new(bubble.min.x - 72.0, bubble.min.y),
             bubble.max,
         );
         ui.ctx().data_mut(|d| d.insert_temp(hover_id, hit));
+    }
+    if let Some(before_seq) = fork_before {
+        let session_id = app.chat.session_id;
+        app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
+            session_id,
+            before_seq: Some(before_seq),
+        }));
+        app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
+        if app.chat.draft.trim().is_empty() {
+            app.chat.draft = text.to_owned();
+        }
     }
     if open_editor {
         app.chat.editing_turn = Some(i);
@@ -320,6 +347,26 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
         let focus_id = ui.id().with(("edit_prompt", i)).with("focused");
         ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
     }
+    ui.add_space(8.0);
+}
+
+/// "Inherited history above": where a fork's own history starts (port plan
+/// 3.1, dsh's divider).
+fn inherited_divider(ui: &mut egui::Ui, t: &Theme) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        let label = kit::txt("Inherited history above", 12.0, Weight::Regular, kit::col(t.alias.label[2]));
+        let galley = ui.fonts(|f| {
+            f.layout_no_wrap("Inherited history above".into(), kit::font(12.0, Weight::Regular), egui::Color32::WHITE)
+        });
+        let side = ((w - galley.size().x - 24.0) / 2.0).max(8.0);
+        let (l, _) = ui.allocate_exact_size(Vec2::new(side, 12.0), egui::Sense::hover());
+        ui.painter().hline(l.x_range(), l.center().y, kit::Level::L2.stroke(t));
+        kit::label(ui, label);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(side, 12.0), egui::Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, kit::Level::L2.stroke(t));
+    });
     ui.add_space(8.0);
 }
 
@@ -851,6 +898,7 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
             let session_id = app.chat.session_id;
             app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
                 session_id,
+                before_seq: None,
             }));
             app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
         }

@@ -419,7 +419,7 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             .on_hover_text("Hides them from the list; the logs stay on disk")
             .clicked()
         {
-            remove = Some(|session_id| Request::ArchiveSession { session_id });
+            remove = Some(|session_id| Request::ArchiveSession { session_id, stop: false });
         }
         // What is left of the row, so a long count elides rather than running
         // under the buttons.
@@ -440,6 +440,93 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if let Some(request) = remove {
         let ids = app.chat.selection.take();
         app.remove_sessions(&ids, request);
+    }
+}
+
+/// Work the frontend can see running in a session: a turn, a question for
+/// the person, a reminder. Background jobs only the backend knows; an
+/// archive it refuses for them comes back as an error naming them.
+fn has_live_work(app: &App, id: u64) -> bool {
+    app.chat.running_sessions.contains(&id)
+        || app.chat.waiting_sessions.contains_key(&id)
+        || app.chat.sessions.iter().any(|s| s.id == id && s.scheduled)
+}
+
+/// How long Undo stays offered after an archive.
+const UNDO_ARCHIVE_SECS: u64 = 8;
+
+/// "Archived <title> · Undo" for a few seconds after an archive, and the
+/// archived view's rows (port plan 3.4).
+fn archive_rows(app: &mut App, ui: &mut egui::Ui) {
+    let t = app.theme;
+    if let Some((id, title, at)) = app.chat.undo_archive.clone() {
+        if at.elapsed().as_secs() >= UNDO_ARCHIVE_SECS {
+            app.chat.undo_archive = None;
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                kit::label(
+                    ui,
+                    kit::txt(
+                        format!("Archived “{}”", kit::one_line(&title, 28)),
+                        12.0,
+                        Weight::Regular,
+                        kit::col(t.alias.label[2]),
+                    ),
+                );
+                if kit::button(ui, "Undo", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                    app.chat.undo_archive = None;
+                    app.send(UiCommand::SendRequest(Request::UnarchiveSession { session_id: id }));
+                    app.send(UiCommand::SendRequest(Request::ListSessions));
+                }
+            });
+        }
+    }
+}
+
+fn archived_view(app: &mut App, ui: &mut egui::Ui) {
+    let t = app.theme;
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        kit::label(ui, kit::txt("Archived", 12.0, Weight::Medium, kit::col(t.alias.label[2])));
+    });
+    if app.chat.archived_rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            kit::label(ui, kit::txt("Nothing archived.", 12.0, Weight::Regular, kit::col(t.alias.label[3])));
+        });
+        return;
+    }
+    let mut restore = None;
+    for row in &app.chat.archived_rows {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            kit::label(
+                ui,
+                kit::txt(kit::one_line(&row.title, 30), 13.0, Weight::Regular, kit::col(t.alias.label[1])),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::button(ui, "Unarchive", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                    restore = Some(row.id);
+                }
+            });
+        });
+    }
+    if let Some(id) = restore {
+        app.chat.archived_rows.retain(|r| r.id != id);
+        app.send(UiCommand::SendRequest(Request::UnarchiveSession { session_id: id }));
+        app.send(UiCommand::SendRequest(Request::ListSessions));
+    }
+}
+
+/// Pin a session at the end of the pinned list, or unpin it.
+fn toggle_pin(pinned: &mut Vec<u64>, id: u64) {
+    if let Some(at) = pinned.iter().position(|p| *p == id) {
+        pinned.remove(at);
+    } else {
+        pinned.push(id);
     }
 }
 
@@ -648,22 +735,30 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             (s.id, s.title.clone(), s.updated_at.max(s.created_at), snippet)
         })
         .collect();
+    // Pinned rows leave their group and sit above every group, in pin
+    // order (port plan 6.3). A pin whose session is gone is ignored, not
+    // pruned: the list is the user's and the session may only be archived.
+    let (pinned_rows, rows): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|r| app.pinned_sessions.contains(&r.0));
+    let mut pinned_rows = pinned_rows;
+    pinned_rows.sort_by_key(|r| app.pinned_sessions.iter().position(|p| *p == r.0));
     let active_id = app.chat.session_id;
     let grouped = app.workspaces.grouped && !app.workspaces.rows.is_empty();
     let by_updated = app.workspaces.by_updated;
     let pending = app.chat.pending_delete;
-    let allow_delete = rows.len() > 1;
+    let allow_delete = rows.len() + pinned_rows.len() > 1;
     let mut action: Option<RowAction> = None;
     // The rows actually drawn, top to bottom: what a Shift+click ranges over
     // and what the selection may hold.
     let mut listed: Vec<u64> = Vec::new();
 
+    archive_rows(app, ui);
     let scroll_rect = ui.available_rect_before_wrap();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            if rows.is_empty() {
+            if rows.is_empty() && pinned_rows.is_empty() {
                 kit::label(
                     ui,
                     kit::txt(
@@ -719,6 +814,19 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 }
             };
 
+            if !pinned_rows.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    kit::label(
+                        ui,
+                        kit::txt("Pinned", 12.0, Weight::Medium, kit::col(t.alias.label[2])),
+                    );
+                });
+                for row in &pinned_rows {
+                    session_row(app, ui, row, &mut listed, &mut action);
+                }
+                ui.add_space(6.0);
+            }
             if grouped {
                 // The projection is the backend's, order included; the only
                 // thing decided here is what is folded shut.
@@ -807,6 +915,9 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                     session_row(app, ui, row, &mut listed, &mut action);
                 }
             }
+            if app.chat.show_archived {
+                archived_view(app, ui);
+            }
             ui.add_space(20.0);
         });
     app.chat.selection.retain_listed(&listed);
@@ -816,13 +927,23 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
 
     // The row menu is an overlay so it can spill past the column.
     if let Some((id, rect)) = app.chat.row_menu {
+        let pinned = app.pinned_sessions.contains(&id);
         let items = vec![
             kit::MenuItem::new("Open"),
             kit::MenuItem::new("Rename"),
+            kit::MenuItem::new(if pinned { "Unpin" } else { "Pin to top" }),
+            kit::MenuItem::new("Mark as unread"),
             kit::MenuItem::new("Fork session")
                 .detail("Copy the completed turns into a new session"),
-            kit::MenuItem::new("Archive session").detail("Hides the row; the log stays on disk"),
+            if has_live_work(app, id) {
+                kit::MenuItem::new("Archive and stop")
+                    .detail("Ends its running turn, jobs and reminders, then hides the row")
+            } else {
+                kit::MenuItem::new("Archive session").detail("Hides the row; the log stays on disk")
+            },
             kit::MenuItem::new("Copy title"),
+            kit::MenuItem::new("Copy session ID"),
+            kit::MenuItem::new("Move to folder…").detail("Work in another folder from the next turn"),
             kit::MenuItem::new("Export log…").detail("Save the session's event log as JSONL"),
             kit::MenuItem::new("Delete session")
                 .danger(true)
@@ -841,9 +962,29 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
         match picked {
             Some(0) => action = Some(RowAction::Switch(id)),
             Some(1) => action = Some(RowAction::Rename(id)),
-            Some(2) => action = Some(RowAction::Fork(id)),
-            Some(3) => action = Some(RowAction::Archive(id)),
-            Some(4) => {
+            Some(2) => {
+                toggle_pin(&mut app.pinned_sessions, id);
+                app.persist_settings();
+            }
+            // Only meaningful for a session not on screen: the open one is
+            // read as it is drawn.
+            Some(3) => {
+                if id != app.chat.session_id {
+                    app.chat.unseen_sessions.insert(id);
+                }
+            }
+            Some(4) => action = Some(RowAction::Fork(id)),
+            Some(5) => action = Some(RowAction::Archive(id)),
+            Some(7) => ui.ctx().output_mut(|o| o.copied_text = id.to_string()),
+            // Port plan 3.2: the backend refuses a running session or a
+            // folder that is not there, and says so in the log.
+            Some(8) => {
+                app.chat.row_menu = None;
+                if let Some(cwd) = rfd::FileDialog::new().pick_folder() {
+                    app.send(UiCommand::SendRequest(protocol::Request::SetSessionFolder { session_id: id, cwd }));
+                }
+            }
+            Some(6) => {
                 if let Some(s) = app.chat.sessions.iter().find(|s| s.id == id) {
                     let title = s.title.clone();
                     ui.ctx().output_mut(|o| o.copied_text = title);
@@ -852,7 +993,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             // Export (harness §3.5): the log *is* the export format, and the
             // frontend shares the machine with it, so this is a file copy
             // through the OS save dialog — no request needed.
-            Some(5) => {
+            Some(9) => {
                 app.chat.row_menu = None;
                 let src = sica_core::paths::sessions_dir().join(format!("{id}.jsonl"));
                 if !src.is_file() {
@@ -868,7 +1009,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                     }
                 }
             }
-            Some(6) => action = Some(RowAction::Arm(id)),
+            Some(10) => action = Some(RowAction::Arm(id)),
             _ => {}
         }
         if !open {
@@ -935,6 +1076,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 .detail("The order Move up / Move down sets, kept by the backend")
                 .checked(!by_updated),
             kit::MenuItem::new("Add workspace…").sep_above(true),
+            kit::MenuItem::new("Show archived").checked(app.chat.show_archived).sep_above(true),
         ];
         let mut open = true;
         let picked = kit::menu(
@@ -952,6 +1094,13 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             Some(2) => ws_action = Some(WsAction::ByUpdated(true)),
             Some(3) => ws_action = Some(WsAction::ByUpdated(false)),
             Some(4) => ws_action = Some(WsAction::Add),
+            Some(5) => {
+                app.chat.show_archived = !app.chat.show_archived;
+                if app.chat.show_archived {
+                    app.send(UiCommand::SendRequest(Request::ListArchivedSessions));
+                }
+                app.workspaces.view_menu = None;
+            }
             _ => {}
         }
         if !open {
@@ -1006,11 +1155,18 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             // the list is refreshed so the row carries its real title.
             app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
                 session_id: id,
+                before_seq: None,
             }));
             app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
         }
         Some(RowAction::Archive(id)) => {
-            app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id });
+            let title = app.chat.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
+            if has_live_work(app, id) {
+                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: true });
+            } else {
+                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: false });
+            }
+            app.chat.undo_archive = Some((id, title, std::time::Instant::now()));
         }
         Some(RowAction::Toggle(id)) => {
             app.chat.row_menu = None;
@@ -1579,10 +1735,12 @@ fn rename_row(app: &mut App, ui: &mut egui::Ui, id: u64, on_action: &mut dyn FnM
 /// Status precedence (§4.1): waiting on a human → running → completed while
 /// away → nothing at all.
 fn row_dot(app: &App, id: u64) -> Option<DotState> {
-    if app.chat.waiting_sessions.contains(&id) {
+    if app.chat.waiting_sessions.contains_key(&id) {
         Some(DotState::Warning)
     } else if app.chat.running_sessions.contains(&id) {
         Some(DotState::Ongoing)
+    } else if app.chat.failed_sessions.contains(&id) {
+        Some(DotState::Error)
     } else if app.chat.unseen_sessions.contains(&id) {
         Some(DotState::Done)
     } else {
@@ -1685,8 +1843,10 @@ fn draw_row(
         return;
     }
 
-    // Title + relative time.
-    let time_text = relative_time(created_at);
+    // Title + relative time — or, while the session waits on a person,
+    // what it waits for (port plan 6.3), which is the more urgent fact.
+    let waiting = app.chat.waiting_sessions.get(&id).copied();
+    let time_text = waiting.map(str::to_string).unwrap_or_else(|| relative_time(created_at));
     let time_font = kit::font(12.0, Weight::Regular);
     let time_w = ui
         .fonts(|f| f.layout_no_wrap(time_text.clone(), time_font.clone(), egui::Color32::WHITE))
@@ -1741,7 +1901,7 @@ fn draw_row(
             Align2::RIGHT_CENTER,
             &time_text,
             time_font,
-            kit::col(t.alias.label[2]),
+            if waiting.is_some() { kit::col(t.alias.warn) } else { kit::col(t.alias.label[2]) },
         );
         // The non-interactive alarm (UI §6.10): the session holds an
         // active reminder. It says the list is non-empty, not that a live
@@ -2183,7 +2343,7 @@ mod tests {
         h.click_text("Archive");
         assert_eq!(
             h.requests(),
-            ["ArchiveSession { session_id: 2 }", "ArchiveSession { session_id: 3 }"]
+            ["ArchiveSession { session_id: 2, stop: false }", "ArchiveSession { session_id: 3, stop: false }"]
         );
         assert_eq!(h.listed(), [1]);
         assert!(h.selected().is_empty());
@@ -2226,8 +2386,8 @@ mod tests {
         assert_eq!(
             h.requests(),
             [
-                "ArchiveSession { session_id: 1 }",
-                "ArchiveSession { session_id: 2 }",
+                "ArchiveSession { session_id: 1, stop: false }",
+                "ArchiveSession { session_id: 2, stop: false }",
                 "LoadSession { session_id: 3 }",
             ]
         );
@@ -2266,7 +2426,7 @@ mod tests {
     }
 
     /// Esc is consumed: it clears the selection, and the running turn the
-    /// composer would have interrupted keeps going. The third Esc shows that
+    /// composer would have interrupted keeps going. The last two show that
     /// the composer was listening.
     #[test]
     fn esc_clears_the_selection_and_nothing_else() {
@@ -2283,6 +2443,10 @@ mod tests {
         assert!(h.selected().is_empty());
         assert!(h.requests().is_empty(), "no turn was interrupted");
 
+        // A stop takes two presses within half a second (port plan 6.1):
+        // the third Esc only arms it, the fourth stops.
+        h.escape();
+        assert!(h.requests().is_empty(), "one Esc does not stop a turn");
         h.escape();
         assert_eq!(h.requests(), ["InterruptTurn { session_id: 1 }"]);
     }
@@ -2406,6 +2570,15 @@ mod tests {
         s.toggle(2);
         assert_eq!(s.take(), [1, 2]);
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn pinning_twice_unpins_and_keeps_the_others_in_order() {
+        let mut pinned = vec![4, 9];
+        toggle_pin(&mut pinned, 7);
+        assert_eq!(pinned, vec![4, 9, 7]);
+        toggle_pin(&mut pinned, 9);
+        assert_eq!(pinned, vec![4, 7]);
     }
 
     #[test]

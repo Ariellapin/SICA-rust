@@ -180,7 +180,7 @@ impl Level {
     pub fn color(self, t: &Theme) -> Color32 {
         cola(t.alias.border[self as usize])
     }
-    fn stroke(self, t: &Theme) -> Stroke {
+    pub fn stroke(self, t: &Theme) -> Stroke {
         Stroke::new(HAIRLINE, self.color(t))
     }
 }
@@ -431,7 +431,7 @@ pub fn pill(ui: &mut Ui, text: &str, active: bool) -> Response {
     let font = font(12.0, Weight::Regular);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE));
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 24.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(
@@ -1271,6 +1271,41 @@ pub fn footnote(ui: &mut Ui, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A pill is a button: every caller toggles on `.clicked()`. Allocated
+    /// with a hover-only sense it never saw one (egui only reports clicks
+    /// to widgets that sense them), so every pill toggle was dead.
+    #[test]
+    fn a_pill_takes_a_click() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let (_app, _rx) = crate::app::App::for_test(&ctx);
+        let at = egui::pos2(14.0, 12.0);
+        let mut clicked = false;
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (n, events) in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)]]
+            .into_iter()
+            .enumerate()
+        {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(n as f64 * 0.1),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(c, |ui| {
+                    clicked |= pill(ui, "Statistics", false).clicked();
+                });
+            });
+        }
+        assert!(clicked);
+    }
+
     use super::*;
 
     #[test]

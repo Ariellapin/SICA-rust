@@ -151,6 +151,8 @@ pub struct TrajectoryState {
     pub collapsed:  std::collections::HashSet<u64>,
     /// Timeline segments sized by real duration rather than equally.
     pub actual_duration: bool,
+    /// The per-turn statistics table in place of the ledger (plan 6.7).
+    pub turns_table: bool,
     /// Set when a row should be scrolled into view on the next frame — the
     /// Inspect pill's jump, and the "Load more" landing.
     pub scroll_to:  Option<u64>,
@@ -228,6 +230,11 @@ pub struct App {
     pub content_px:            u8,
     pub transcript_compact:    bool,
     pub busy_enter:            BusyEnter,
+    /// Sessions pinned above the groups, in pin order (port plan 6.3).
+    pub pinned_sessions:       Vec<u64>,
+    /// The `Ctrl+/` keyboard reference is open, and what it is filtered by.
+    pub shortcuts_open:        bool,
+    pub shortcuts_query:       String,
     pub reduce_motion:         bool,
     pub log_raw_llm:           bool,
     pub idealist_auto_apply_be: bool,
@@ -888,6 +895,22 @@ pub struct ChatState {
     /// summarizer round-trip still have to unwind — so the UI reports
     /// "Stopping…" rather than pretending the work already ended.
     pub interrupt_requested: bool,
+    /// The sidebar's archived view is open (port plan 3.4), and what it lists.
+    pub show_archived: bool,
+    pub archived_rows: Vec<protocol::SessionMeta>,
+    /// The session just archived from its menu, its title, and when: the
+    /// sidebar offers Undo for a few seconds (port plan 3.4).
+    pub undo_archive: Option<(u64, String, std::time::Instant)>,
+    /// For a fork, the index of the first turn of its own: the transcript
+    /// draws "Inherited history above" there (port plan 3.1). Equal to
+    /// `turns.len()` while the fork has none yet. Set from `SessionLoaded`.
+    pub inherited_divider: Option<usize>,
+    /// When Esc was last pressed over a running turn: a second press within
+    /// `composer::ESC_STOP_WINDOW` stops it (port plan 6.1).
+    pub last_escape: Option<f64>,
+    /// Which earlier prompt Up/Down has put in the draft, newest = 0 (port
+    /// plan 6.2). `None` once the draft is the user's own text again.
+    pub recall: Option<usize>,
     /// `true` while the backend is summarising older history to free context.
     /// Surfaced as a "COMPRESSING" marker in the status bar; the finished
     /// result lands in the transcript as a [`Notice`].
@@ -899,8 +922,13 @@ pub struct ChatState {
     /// Sessions with a turn in flight. `TurnStarted`/`TurnFinished` carry a
     /// session id, so a background session's dot is live too (§4.1).
     pub running_sessions: std::collections::HashSet<u64>,
-    /// Sessions blocked on a human (approval / question / plan review).
-    pub waiting_sessions: std::collections::HashSet<u64>,
+    /// Sessions blocked on a human, with what they wait for: "Approval",
+    /// "Plan review" or "Answer" — the word the sidebar row shows in place
+    /// of its time (port plan 6.3).
+    pub waiting_sessions: std::collections::HashMap<u64, &'static str>,
+    /// Sessions whose last turn ended in an error, until the next one
+    /// starts: the row's red mark (port plan 6.3).
+    pub failed_sessions: std::collections::HashSet<u64>,
     /// Sessions that completed a turn while not on screen; cleared on open.
     pub unseen_sessions: std::collections::HashSet<u64>,
     /// Queued-but-not-started messages, in the order they will run — the
@@ -1401,6 +1429,9 @@ impl App {
             content_px,
             transcript_compact: settings.transcript_compact,
             busy_enter: BusyEnter::parse(&settings.busy_enter),
+            pinned_sessions: settings.pinned_sessions.clone(),
+            shortcuts_open: false,
+            shortcuts_query: String::new(),
             reduce_motion: settings.reduce_motion,
             log_raw_llm: settings.log_raw_llm,
             idealist_auto_apply_be: settings.idealist_auto_apply_be,
@@ -1657,6 +1688,7 @@ impl App {
             content_px:             self.content_px,
             transcript_compact:     self.transcript_compact,
             busy_enter:             self.busy_enter.as_str().to_string(),
+            pinned_sessions:        self.pinned_sessions.clone(),
             reduce_motion:          self.reduce_motion,
             chat_content_width:     self.layout.content_w,
             log_raw_llm:            self.log_raw_llm,
@@ -2147,6 +2179,12 @@ impl App {
         for id in ids {
             self.send(UiCommand::SendRequest(request(*id)));
         }
+        // The rows go now; the list that comes back puts back any the
+        // backend refused (an archive of a session with work running).
+        self.send(UiCommand::SendRequest(Request::ListSessions));
+        if self.chat.show_archived {
+            self.send(UiCommand::SendRequest(Request::ListArchivedSessions));
+        }
         self.chat.sessions.retain(|s| !ids.contains(&s.id));
         if ids.contains(&self.chat.session_id) {
             if let Some(next) = self.chat.sessions.first().map(|s| s.id) {
@@ -2367,6 +2405,7 @@ impl App {
                 let first_hop = !self.chat.running_sessions.contains(&session_id);
                 self.chat.running_sessions.insert(session_id);
                 self.chat.unseen_sessions.remove(&session_id);
+                self.chat.failed_sessions.remove(&session_id);
                 // A new turn retires the checklist (the projection clears
                 // on turn start; the log keeps the audit).
                 if session_id == self.chat.session_id {
@@ -2476,6 +2515,9 @@ impl App {
                 // asked for. `TurnUsage` closes the request.
                 if session_id != self.chat.session_id {
                     self.chat.unseen_sessions.insert(session_id);
+                }
+                if finish_reason == "error" {
+                    self.chat.failed_sessions.insert(session_id);
                 }
                 if let Some(t) = self.active_turn_mut() {
                     t.finished = true;
@@ -2719,6 +2761,9 @@ impl App {
                 };
                 self.provider_models.insert(base_url, entry);
             }
+            UiEvent::ArchivedSessions { sessions } => {
+                self.chat.archived_rows = sessions;
+            }
             UiEvent::SessionSearch { hits } => {
                 self.chat.search_hits = hits;
             }
@@ -2763,6 +2808,13 @@ impl App {
                     return;
                 }
                 self.chat.turns = rebuild_turns(&session);
+                self.chat.inherited_divider = session.inherited_through.map(|th| {
+                    self.chat
+                        .turns
+                        .iter()
+                        .position(|t| t.user_seq.is_some_and(|s| s > th))
+                        .unwrap_or(self.chat.turns.len())
+                });
                 // Pagination (§3.6): a long session opens on its newest
                 // page; "Load earlier" walks back a page at a time.
                 self.chat.hidden_before = self.chat.turns.len().saturating_sub(PAGE_TURNS);
@@ -2856,7 +2908,7 @@ impl App {
                     LogKind::Event,
                     format!("approval requested: {skill} — {reason}"),
                 );
-                self.chat.waiting_sessions.insert(session_id);
+                self.chat.waiting_sessions.insert(session_id, "Approval");
                 self.pending_approval = Some(PendingApproval {
                     id, session_id, skill, args_preview, reason,
                 });
@@ -2868,7 +2920,9 @@ impl App {
                 let lowered = question.to_lowercase();
                 let plan_review = options.iter().any(|o| o.eq_ignore_ascii_case("approve"))
                     && (lowered.contains("plan") || options.len() <= 3);
-                self.chat.waiting_sessions.insert(session_id);
+                self.chat
+                    .waiting_sessions
+                    .insert(session_id, if plan_review { "Plan review" } else { "Answer" });
                 self.pending_question = Some(PendingQuestion {
                     id, session_id, question, detail,
                     picked: vec![false; options.len()],

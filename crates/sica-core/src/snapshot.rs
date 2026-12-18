@@ -143,6 +143,15 @@ fn normalize_event(obj: &mut Map<String, Value>, sidecar: &mut Sidecar) {
             // reason, is what a scenario asserts.
             obj.insert("delay_ms".into(), Value::String("{{delay}}".into()));
         }
+        "token_usage" => {
+            // Measured time: no two runs agree on it. The token counts
+            // beside it are what a scenario asserts.
+            for key in ["ttft_ms", "model_ms"] {
+                if obj.contains_key(key) {
+                    obj.insert(key.into(), Value::String("{{ms}}".into()));
+                }
+            }
+        }
         "context_injected" => {
             // The runtime-context snapshot is time, cwd, os and model. Only
             // the time line is volatile; `replace_paths` handles the cwd,

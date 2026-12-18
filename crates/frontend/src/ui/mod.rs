@@ -16,6 +16,7 @@ pub mod kit;
 pub mod log_panel;
 mod onboarding;
 mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod strings;
 
@@ -114,6 +115,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
     chat::lightbox(app, ctx);
     // Last, so it sits over everything the first run has no use for yet.
     onboarding::draw(app, ctx);
+    shortcuts::draw(app, ctx);
     draw_toast(app, ctx, central);
 }
 

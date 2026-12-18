@@ -129,6 +129,10 @@ pub enum EventKind {
     /// The user archived the session: it leaves the list but the log stays on
     /// disk, which is the whole difference from deleting it.
     SessionArchived,
+    /// The archive was undone (dsh port plan 3.4): the newest of the two
+    /// decides. Reverses the guide's §13 "archive is one-way", because undo
+    /// needs it.
+    SessionUnarchived,
     /// One user message opens a turn; `turn_id` groups the hops under it.
     /// `source` says who opened it — a human, a goal round, or a queued
     /// followup — which is what the goal skills' authority check reads:
@@ -252,6 +256,18 @@ pub enum EventKind {
         prompt_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completion_tokens: Option<u32>,
+        /// Prompt tokens the server took from its cache (the provider's
+        /// `cached_tokens` or llama.cpp's `cache_n`); absent when it did
+        /// not say. Against `prompt_tokens` this is the hop's cache hit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u32>,
+        /// Request out to first streamed token. Absent on a hop that
+        /// streamed nothing, and in logs written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
+        /// Request out to the stream's end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_ms: Option<u64>,
     },
     /// A message imported from a pre-event-log TOML session. Passed through
     /// verbatim; its tool metadata is unrecoverable.
@@ -323,6 +339,33 @@ pub enum EventKind {
     /// A background job ended. Durable audit only — what the model reads is
     /// the `ContextInjected { source: JobNotice }` that accompanies it, so
     /// the notice is part of the derived history and this is not.
+    /// A background job started (dsh port plan 3.5). With `JobFinished`
+    /// it says which jobs were running when the process stopped: a start
+    /// with no finish after it died with the app (`backend::repair`). Ids
+    /// restart at `-1` per process, so the two pair in log order.
+    JobStarted {
+        id: String,
+        kind: String,
+        command: String,
+    },
+    /// The session's working directory moved (dsh port plan 3.2): an
+    /// operator's "Move to folder…", or the harness falling back to the
+    /// original folder when the current one vanished. Folded over the
+    /// header's `cwd` — the newest one wins. Never a model tool.
+    WorkingDirChanged {
+        cwd: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<std::path::PathBuf>,
+    },
+    /// This session is a fork (dsh port plan 3.1): every event up to and
+    /// including `through_seq` was copied from session `from`. Rows after it
+    /// are the fork's own, including the closers of a turn the cut landed
+    /// inside. Bookkeeping: the model never reads it; the transcript draws
+    /// "Inherited history above" at it.
+    Forked {
+        from: u64,
+        through_seq: u64,
+    },
     JobFinished {
         id: String,
         status: String,
@@ -507,6 +550,20 @@ pub enum ContextSource {
     /// that outlive a session. Refreshed at turn start like `Instructions`:
     /// a new snapshot lands only when the store changed.
     LongTermMemory,
+    /// The plan-mode instructions, appended the first time plan mode is
+    /// entered and kept from then on (dsh port plan 2.3): adding and
+    /// removing them from the system prompt rewrote the cached prefix.
+    PlanPolicy,
+    /// "Plan mode is active / inactive": one line per switch, which is all
+    /// that changes when the mode flips.
+    PlanStatus,
+    /// The open todo list, put back in front of the model: after it went
+    /// unchanged for a while, or after a compaction folded the conversation
+    /// that wrote it (dsh port plan 2.4).
+    TodoReminder,
+    /// What a restart cost the session (`backend::repair`): the cut-off
+    /// turn, the jobs that died with the process. Said once.
+    RestartNotice,
 }
 
 impl ContextSource {
@@ -524,6 +581,10 @@ impl ContextSource {
             ContextSource::RuntimeContext => "runtime context".into(),
             ContextSource::SessionMemory => "session memory".into(),
             ContextSource::LongTermMemory => "long-term memory".into(),
+            ContextSource::PlanPolicy => "plan-mode instructions".into(),
+            ContextSource::PlanStatus => "plan-mode status".into(),
+            ContextSource::TodoReminder => "todo reminder".into(),
+            ContextSource::RestartNotice => "restart notice".into(),
         }
     }
 }
@@ -701,9 +762,30 @@ pub fn derive_surface(events: &[SessionEvent]) -> Vec<SurfaceEntry> {
         match surface {
             SurfaceOp::Append => out.push(entry),
             SurfaceOp::Replace { start_seq, end_seq } => {
-                out.retain(|e| e.seq < *start_seq || e.seq > *end_seq);
-                let at = out.iter().position(|e| e.seq >= *start_seq).unwrap_or(out.len());
-                out.insert(at, entry);
+                // A span names the first and last entry of a *slice of the
+                // view*, which is what a compaction folds. The view is not
+                // seq-sorted once a summary sits in front of the older tail
+                // it kept, so a chained compaction's span (the previous
+                // summary through some of that tail) runs from a high seq
+                // to a lower one — a seq range would shadow nothing, or
+                // shadow a message the fold kept. When both ends are in
+                // view, the slice between them is what goes.
+                let first = out.iter().position(|e| e.seq == *start_seq);
+                let last = out.iter().position(|e| e.seq == *end_seq);
+                match (first, last) {
+                    (Some(a), Some(b)) if a <= b => {
+                        out.drain(a..=b);
+                        out.insert(a, entry);
+                    }
+                    // An end already shadowed (a span naming the original
+                    // seqs of an earlier fold), or a log written before:
+                    // the seq range, as it always was.
+                    _ => {
+                        out.retain(|e| e.seq < *start_seq || e.seq > *end_seq);
+                        let at = out.iter().position(|e| e.seq >= *start_seq).unwrap_or(out.len());
+                        out.insert(at, entry);
+                    }
+                }
             }
         }
     }
@@ -921,7 +1003,7 @@ mod tests {
             ev(2, EventKind::TurnStart { turn_id: 1, source: TurnSource::Human }),
             user(3, "hi"),
             assistant(4, "hello"),
-            ev(5, EventKind::TokenUsage { used: 1, limit: 2, budget: 3, prompt_tokens: None, completion_tokens: None }),
+            ev(5, EventKind::TokenUsage { used: 1, limit: 2, budget: 3, prompt_tokens: None, completion_tokens: None, cached_tokens: None, ttft_ms: None, model_ms: None }),
             ev(6, EventKind::TurnEnd { turn_id: 1, finish_reason: "done".into(), hops: 0 }),
             ev(7, EventKind::Unknown),
         ];
@@ -1003,6 +1085,31 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].content, "S2");
         assert_eq!(msgs[1].content, "e");
+    }
+
+    /// A compaction folds a slice of the *view*. After a first summary,
+    /// the view is that summary (a high seq) followed by the tail it kept
+    /// (lower seqs), so a second fold of the summary and part of that tail
+    /// names a span from a high seq to a lower one. Read as a seq range it
+    /// shadowed nothing, and the request the model got stopped matching
+    /// the log (`compaction-replace`, 2026-12-18).
+    #[test]
+    fn a_chained_fold_runs_from_the_summary_into_its_older_tail() {
+        let mut log = vec![user(1, "a"), assistant(2, "b"), user(3, "c"), assistant(4, "d"), user(5, "e")];
+        log.push(ev(6, EventKind::CompactionSummary {
+            surface: SurfaceOp::Replace { start_seq: 1, end_seq: 2 },
+            content: "S1".into(), summary: "S1".into(), folded: 2, before_tokens: 0, after_tokens: 0,
+        }));
+        let seqs: Vec<u64> = derive_surface(&log).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![6, 3, 4, 5]);
+        // Fold S1, c and d; e stays — although its seq (5) lies between
+        // d's (4) and S1's (6).
+        log.push(ev(7, EventKind::CompactionSummary {
+            surface: SurfaceOp::Replace { start_seq: 6, end_seq: 4 },
+            content: "S2".into(), summary: "S2".into(), folded: 3, before_tokens: 0, after_tokens: 0,
+        }));
+        let msgs = derive_messages(&log);
+        assert_eq!(msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), vec!["S2", "e"]);
     }
 
     #[test]
@@ -1196,7 +1303,7 @@ mod tests {
                 content: "f".into(),
             },
             EventKind::LlmRetry { attempt: 1, max: 5, delay_ms: 500, reason: "HTTP 503".into() },
-            EventKind::TokenUsage { used: 1, limit: 2, budget: 3, prompt_tokens: Some(1), completion_tokens: None },
+            EventKind::TokenUsage { used: 1, limit: 2, budget: 3, prompt_tokens: Some(1), completion_tokens: None, cached_tokens: None, ttft_ms: None, model_ms: None },
             EventKind::LegacyMessage { surface: SurfaceOp::Append, message: Message::user("old") },
         ];
         for (i, kind) in kinds.into_iter().enumerate() {

@@ -488,7 +488,7 @@ async fn main() -> Result<()> {
         &mut reader,
         vec![
             (902, new_session()),
-            (903, Request::ArchiveSession { session_id: archived }),
+            (903, Request::ArchiveSession { session_id: archived, stop: false }),
             (904, Request::DeleteSession { session_id: deleted }),
         ],
     )

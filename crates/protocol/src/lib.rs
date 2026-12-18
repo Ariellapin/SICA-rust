@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Default prompt-budget occupancy (percent) at which the backend folds older
 /// history into an LLM-written summary instead of letting the trimmer amputate
@@ -42,11 +42,16 @@ pub struct CompactPolicy {
     /// Extra attempts when the summariser returns nothing usable or is cut
     /// off by `max_tokens` (a truncated summary is discarded, never kept).
     pub retries: u32,
+    /// Ask for dsh's short handoff summary instead of the eight headed
+    /// sections (dsh port plan 2.6, decision R3) — the second arm of the
+    /// A/B that decides which one a local model keeps facts with.
+    #[serde(default)]
+    pub handoff: bool,
 }
 
 impl Default for CompactPolicy {
     fn default() -> Self {
-        Self { threshold_pct: COMPACT_TRIGGER_PCT, retain_pct: 16, max_tokens: 8192, retries: 1 }
+        Self { threshold_pct: COMPACT_TRIGGER_PCT, retain_pct: 16, max_tokens: 8192, retries: 1, handoff: false }
     }
 }
 
@@ -344,13 +349,26 @@ pub enum Request {
     /// Give a session a title of the user's own. The auto-titler only fires
     /// while the title is still the one it wrote, so this pins it.
     RenameSession { session_id: u64, title: String },
+    /// Move a session to another working directory (v34, port plan 3.2).
+    /// Refused while it runs a turn or when the folder does not exist.
+    SetSessionFolder { session_id: u64, cwd: std::path::PathBuf },
     /// Copy a session's *completed* turns into a fresh session — the same cut
     /// `subagent-fork` uses, so an in-flight turn never crosses. Answers
     /// `SessionCreated` with the new id.
-    ForkSession   { session_id: u64 },
+    /// Fork at the last completed turn, or — with `before_seq` — just
+    /// before that user message (dsh port plan 3.1, v34).
+    ForkSession   { session_id: u64, before_seq: Option<u64> },
     /// Hide a session from the list. The log stays on disk; unlike
     /// `DeleteSession` nothing is lost.
-    ArchiveSession { session_id: u64 },
+    /// Archive a session. Refused while it has work running — a turn,
+    /// background jobs, reminders — unless `stop`, which ends that work
+    /// through its normal paths first (v34, port plan 3.4).
+    ArchiveSession { session_id: u64, stop: bool },
+    /// Undo an archive (v34, port plan 3.4).
+    UnarchiveSession { session_id: u64 },
+    /// The archived sessions, for the sidebar's archived view. Answered by
+    /// `ArchivedSessions`.
+    ListArchivedSessions,
     /// Substring search over every session's stored messages. Answers
     /// `SearchSessions`.
     SearchSessions { query: String },
@@ -519,6 +537,7 @@ pub enum Response {
     SessionList    { sessions: Vec<SessionMeta> },
     /// Content-search hits, newest first, capped by the backend.
     SessionSearch  { hits: Vec<SessionHit> },
+    ArchivedSessions { sessions: Vec<SessionMeta> },
     SessionCreated { id: u64 },
     SessionLoaded  { session: SessionDump },
     /// The whole workspace projection. It is small — one row per registered
@@ -805,6 +824,49 @@ pub struct TurnRowDump {
     pub ts_start:        i64,
     pub ts_end:          i64,
     pub tool_calls:      u32,
+    /// The turn's statistics row (v34).
+    #[serde(default)]
+    pub perf:            TurnPerf,
+}
+
+/// One turn's cost and timing, summed over its hops from the log's
+/// `TokenUsage` and tool rows (dsh port plan 6.7). Zero where the log does
+/// not say: a provider that sends no usage, a log older than the fields.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnPerf {
+    /// Prompt tokens of the turn's last hop: how full the context was.
+    pub context:  u32,
+    /// Prompt tokens summed over the hops (the cache-hit denominator).
+    pub prompt:   u32,
+    /// Completion tokens summed over the hops.
+    pub output:   u32,
+    /// Prompt tokens the server took from its cache, summed.
+    pub cached:   u32,
+    /// Whether any hop reported a cache reading. A server that never does
+    /// has no hit rate, which is not the same as a rate of 0%.
+    pub cache_reported: bool,
+    /// First hop's request to first token.
+    pub ttft_ms:  u64,
+    /// The model's time over all hops, request out to stream end.
+    pub model_ms: u64,
+    /// The generating part of `model_ms` (each hop's time after its first
+    /// token): the denominator of output speed.
+    pub gen_ms:   u64,
+    /// Tool time: each call's dispatch to its result, summed.
+    pub tool_ms:  u64,
+}
+
+impl TurnPerf {
+    /// Token-weighted cache hit, percent: cached over prompt across hops.
+    pub fn cache_hit_pct(&self) -> Option<u32> {
+        (self.cache_reported && self.prompt > 0)
+            .then(|| (u64::from(self.cached) * 100 / u64::from(self.prompt)) as u32)
+    }
+
+    /// Output tokens per second of generation.
+    pub fn output_speed(&self) -> Option<f32> {
+        (self.gen_ms > 0 && self.output > 0).then(|| self.output as f32 * 1000.0 / self.gen_ms as f32)
+    }
 }
 
 /// Which family a [`CatalogEntry`] belongs to. Drives the group headings in
@@ -951,6 +1013,11 @@ pub struct SessionDump {
     /// The session's own memory (v32), when it has one.
     #[serde(default)]
     pub memory: Option<SessionMemoryDump>,
+    /// For a fork, the last seq it inherited: the transcript draws
+    /// "Inherited history above" after the last message at or before it
+    /// (v34, port plan 3.1).
+    #[serde(default)]
+    pub inherited_through: Option<u64>,
 }
 
 /// One active reminder as the frontend draws it (UI guide §6.10). Only

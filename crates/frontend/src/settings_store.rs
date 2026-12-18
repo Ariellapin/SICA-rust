@@ -77,6 +77,9 @@ pub struct Settings {
     /// with "later". Either way it is not asked again.
     #[serde(default)]
     pub onboarded:              bool,
+    /// Sessions pinned above every group (dsh port plan 6.3), in pin order.
+    #[serde(default)]
+    pub pinned_sessions:        Vec<u64>,
 }
 
 fn default_sidebar_group() -> String {
@@ -112,6 +115,7 @@ impl Default for Settings {
             sidebar_order:          default_sidebar_order(),
             default_agent:          None,
             onboarded:              false,
+            pinned_sessions:        Vec::new(),
         }
     }
 }

@@ -54,9 +54,13 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             toolbar(app, ui);
             kit::hairline(ui, kit::Level::L3);
-            timeline(app, ui);
-            kit::hairline(ui, kit::Level::L3);
-            ledger(app, ui);
+            if app.trajectory.turns_table {
+                turns_table(app, ui);
+            } else {
+                timeline(app, ui);
+                kit::hairline(ui, kit::Level::L3);
+                ledger(app, ui);
+            }
         });
 }
 
@@ -99,6 +103,16 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         if kit::pill(ui, if dur { "Actual duration" } else { "Equal width" }, dur).clicked() {
             app.trajectory.actual_duration = !dur;
         }
+        let table = app.trajectory.turns_table;
+        if kit::pill(ui, "Statistics", table)
+            .on_hover_text("One row per turn: context, output, cache hit, first token, model and tool time")
+            .clicked()
+        {
+            app.trajectory.turns_table = !table;
+            if !table {
+                app.load_session_stats();
+            }
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if kit::icon_button(ui, Icon::Refresh, 26.0)
@@ -106,6 +120,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.load_trajectory(true);
+                app.load_session_stats();
             }
             let shown = app.trajectory.rows.len();
             let total = app.trajectory.total.max(shown as u32);
@@ -120,6 +135,145 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             );
         });
     });
+}
+
+// ---------------------------------------------------------------------------
+// Statistics table (plan 6.7)
+// ---------------------------------------------------------------------------
+
+/// Statistics columns, after the turn label: header and width.
+const STAT_COLS: [(&str, f32); 7] = [
+    ("CONTEXT", 70.0),
+    ("OUTPUT", 62.0),
+    ("CACHE", 56.0),
+    ("FIRST TOKEN", 84.0),
+    ("MODEL", 66.0),
+    ("SPEED", 70.0),
+    ("TOOLS", 66.0),
+];
+
+/// One row per turn, folded backend-side from the log (`TurnOutline`), so
+/// a turn a compaction later shadowed still has its row. The cache hit is
+/// token-weighted over the turn's hops: cached prompt tokens over prompt
+/// tokens, not an average of per-hop rates. A cell the log cannot fill (a
+/// provider that reports no cache, a log older than the timing fields)
+/// shows a dash, never a zero.
+fn turns_table(app: &mut App, ui: &mut egui::Ui) {
+    let t = app.theme;
+    if app.stats.session_id != app.chat.session_id && !app.stats.loading {
+        app.load_session_stats();
+    }
+    let rows = &app.stats.outline;
+    if rows.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            kit::label(
+                ui,
+                kit::txt(
+                    if app.stats.loading { "Loading…" } else { "No finished turn yet." },
+                    12.0,
+                    Weight::Regular,
+                    kit::col(t.alias.label[2]),
+                ),
+            );
+        });
+        return;
+    }
+
+    let cells = |rect: Rect| -> (Rect, Vec<Rect>) {
+        let fixed: f32 = STAT_COLS.iter().map(|(_, w)| w).sum();
+        let label_w = (rect.width() - COL_SEQ - fixed).max(80.0);
+        let label = Rect::from_min_size(egui::pos2(rect.min.x + COL_SEQ, rect.min.y), Vec2::new(label_w, rect.height()));
+        let mut x = label.max.x;
+        let cols = STAT_COLS
+            .iter()
+            .map(|(_, w)| {
+                let r = Rect::from_min_size(egui::pos2(x, rect.min.y), Vec2::new(*w, rect.height()));
+                x += w;
+                r
+            })
+            .collect();
+        (label, cols)
+    };
+
+    // Header.
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    let (label, cols) = cells(rect);
+    let font = kit::font(10.0, Weight::Medium);
+    let c = kit::col(t.alias.label[3]);
+    let p = ui.painter();
+    p.text(egui::pos2(rect.min.x, rect.center().y), Align2::LEFT_CENTER, "#", font.clone(), c);
+    p.text(label.left_center(), Align2::LEFT_CENTER, "TURN", font.clone(), c);
+    for ((name, _), at) in STAT_COLS.iter().zip(&cols) {
+        p.text(at.right_center(), Align2::RIGHT_CENTER, *name, font.clone(), c);
+    }
+    kit::hairline(ui, kit::Level::L2);
+
+    let mut jump = None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for r in rows.iter().rev() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let (label, cols) = cells(rect);
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(rect, egui::Rounding::same(4.0), kit::cola(t.alias.hover));
+            }
+            let mono = kit::mono_font(11.0);
+            p.text(
+                egui::pos2(rect.min.x, rect.center().y),
+                Align2::LEFT_CENTER,
+                r.turn_id.to_string(),
+                mono.clone(),
+                kit::col(t.alias.label[3]),
+            );
+            let text = if r.first_user_line.is_empty() { format!("({})", r.source) } else { r.first_user_line.clone() };
+            let font = kit::font(TEXT_SIZE, Weight::Regular);
+            let shown = kit::elide(ui, &text, &font, label.width() - 8.0);
+            let running = r.finish_reason.is_empty();
+            let p = ui.painter();
+            p.text(
+                label.left_center(),
+                Align2::LEFT_CENTER,
+                shown,
+                font,
+                kit::col(t.alias.label[if running { 2 } else { 1 }]),
+            );
+            let f = &r.perf;
+            let dash = || "–".to_string();
+            let values = [
+                if f.context > 0 { thousands(f.context) } else { dash() },
+                if f.output > 0 { thousands(f.output) } else { dash() },
+                f.cache_hit_pct().map_or_else(dash, |p| format!("{p}%")),
+                if f.ttft_ms > 0 { duration(f.ttft_ms as i64) } else { dash() },
+                if f.model_ms > 0 { duration(f.model_ms as i64) } else { dash() },
+                f.output_speed().map_or_else(dash, |s| format!("{s:.0} tok/s")),
+                if f.tool_ms > 0 { duration(f.tool_ms as i64) } else if r.tool_calls > 0 { "0s".into() } else { dash() },
+            ];
+            for (v, at) in values.into_iter().zip(&cols) {
+                p.text(at.right_center(), Align2::RIGHT_CENTER, v, mono.clone(), kit::col(t.alias.label[2]));
+            }
+            if resp
+                .on_hover_text(format!(
+                    "{text}\n{} hop(s) · {} tool call(s) · prompt {} over the hops, {} from cache\nClick to show this turn in the ledger",
+                    r.hops,
+                    r.tool_calls,
+                    thousands(f.prompt),
+                    if f.cache_reported { thousands(f.cached) } else { "not reported".into() },
+                ))
+                .clicked()
+            {
+                jump = Some(r.start_seq);
+            }
+        }
+    });
+    if let Some(seq) = jump {
+        app.trajectory.turns_table = false;
+        app.trajectory.scroll_to = Some(seq);
+        app.trajectory.selected = Some(seq);
+    }
 }
 
 // ---------------------------------------------------------------------------

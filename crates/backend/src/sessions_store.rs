@@ -113,11 +113,19 @@ impl SessionLog {
             src[..=cut]
                 .iter()
                 .filter(|e| {
+                    // Jobs belong to the process and session that started
+                    // them: a fork inheriting a `JobStarted` would report it
+                    // lost on its next load. An earlier `Forked` marker is
+                    // superseded by the one the caller appends.
                     !matches!(
                         e.kind,
                         EventKind::SessionCreated { .. }
                             | EventKind::SessionTitle { .. }
                             | EventKind::SessionArchived
+                            | EventKind::SessionUnarchived
+                            | EventKind::JobStarted { .. }
+                            | EventKind::JobFinished { .. }
+                            | EventKind::Forked { .. }
                     )
                 })
                 .cloned(),
@@ -157,10 +165,24 @@ impl SessionLog {
         format!("Session {}", self.id)
     }
 
-    /// The working directory stamped into the header, if any. `None` for a
+    /// The session's working directory: the newest `WorkingDirChanged`
+    /// (port plan 3.2), else the one stamped into the header. `None` for a
     /// log written before per-session directories existed; the caller falls
     /// back to `paths::working_dir()`.
     pub fn cwd(&self) -> Option<PathBuf> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::WorkingDirChanged { cwd, .. } => Some(cwd.clone()),
+                _ => None,
+            })
+            .or_else(|| header_cwd(&self.events))
+    }
+
+    /// The directory the session was created in — what a vanished folder
+    /// falls back to.
+    pub fn original_cwd(&self) -> Option<PathBuf> {
         header_cwd(&self.events)
     }
 
@@ -193,7 +215,13 @@ impl SessionLog {
     pub fn archived(&self) -> bool {
         self.events
             .iter()
-            .any(|e| matches!(e.kind, EventKind::SessionArchived))
+            .rev()
+            .find_map(|e| match e.kind {
+                EventKind::SessionArchived => Some(true),
+                EventKind::SessionUnarchived => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Timestamp of the newest event — what the sidebar orders on (§4.2).
@@ -513,7 +541,7 @@ fn header_from(id: u64, text: &str) -> Option<SessionHeader> {
     }
     let mut title = head.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let created_at = head.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0);
-    let cwd = head
+    let mut cwd = head
         .get("cwd")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -523,6 +551,16 @@ fn header_from(id: u64, text: &str) -> Option<SessionHeader> {
     for line in lines {
         if line.contains(ARCHIVED_ROW) {
             archived = true;
+        }
+        if line.contains(UNARCHIVED_ROW) {
+            archived = false;
+        }
+        if line.contains(WORKDIR_ROW) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(p) = v.get("cwd").and_then(|p| p.as_str()) {
+                    cwd = Some(PathBuf::from(p));
+                }
+            }
         }
         if line.contains(TITLE_ROW) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
@@ -542,7 +580,9 @@ fn header_from(id: u64, text: &str) -> Option<SessionHeader> {
 }
 
 const ARCHIVED_ROW: &str = "\"type\":\"session_archived\"";
+const UNARCHIVED_ROW: &str = "\"type\":\"session_unarchived\"";
 const TITLE_ROW: &str = "\"type\":\"session_title\"";
+const WORKDIR_ROW: &str = "\"type\":\"working_dir_changed\"";
 
 /// `ts` off a raw row without parsing the rest of it. Every row this app
 /// writes carries `"ts":<millis>` — a shape the writer controls — so the

@@ -25,6 +25,28 @@ pub struct Usage {
     pub prompt_tokens:     u32,
     #[serde(default)]
     pub completion_tokens: u32,
+    /// Prompt tokens the server served from its cache instead of
+    /// evaluating: OpenAI's `prompt_tokens_details.cached_tokens`, or
+    /// llama.cpp's `timings.cache_n` when the usage block lacks it. `0`
+    /// when the server reports neither.
+    #[serde(default, rename = "prompt_tokens_details", deserialize_with = "cached_from_details")]
+    pub cached_tokens:     u32,
+}
+
+fn cached_from_details<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize, Default)]
+    struct Details {
+        #[serde(default)]
+        cached_tokens: u32,
+    }
+    Ok(Option::<Details>::deserialize(d)?.unwrap_or_default().cached_tokens)
+}
+
+/// llama.cpp's per-request timings, sent beside `usage` on the last chunk.
+#[derive(Debug, Deserialize)]
+struct Timings {
+    #[serde(default)]
+    cache_n: u32,
 }
 
 impl Usage {
@@ -49,6 +71,8 @@ struct SseEnvelope {
     choices: Vec<SseChoice>,
     #[serde(default)]
     usage: Option<Usage>,
+    #[serde(default)]
+    timings: Option<Timings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,7 +209,12 @@ pub fn parse_sse_event(json: &str, splitter: &mut ThinkSplitter) -> Option<Strea
         Ok(v) => v,
         Err(_) => return None,
     };
-    let usage = env.usage;
+    let usage = env.usage.map(|mut u| {
+        if u.cached_tokens == 0 {
+            u.cached_tokens = env.timings.as_ref().map_or(0, |t| t.cache_n);
+        }
+        u
+    });
     let Some(choice) = env.choices.into_iter().next() else {
         // The usage-only trailer: no choices, just the final accounting.
         return usage.map(|u| StreamChunk { usage: Some(u), ..StreamChunk::default() });
@@ -284,7 +313,7 @@ mod tests {
         let mut s = ThinkSplitter::new();
         let trailer = r#"{"id":"x","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":7,"total_tokens":127}}"#;
         let chunk = parse_sse_event(trailer, &mut s).unwrap();
-        assert_eq!(chunk.usage, Some(Usage { prompt_tokens: 120, completion_tokens: 7 }));
+        assert_eq!(chunk.usage, Some(Usage { prompt_tokens: 120, completion_tokens: 7, cached_tokens: 0 }));
         assert!(chunk.delta_content.is_empty());
         assert!(chunk.finish_reason.is_none());
         // Some servers put usage on the same chunk as the finish reason.
@@ -294,6 +323,18 @@ mod tests {
         assert_eq!(chunk.usage.unwrap().total(), 3);
         // No choices and no usage: nothing to report.
         assert!(parse_sse_event(r#"{"choices":[]}"#, &mut s).is_none());
+    }
+
+    /// The cache reading, from either spelling.
+    #[test]
+    fn cached_prompt_tokens_are_read_from_details_or_timings() {
+        let mut s = ThinkSplitter::new();
+        let openai = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":64}}}"#;
+        assert_eq!(parse_sse_event(openai, &mut s).unwrap().usage.unwrap().cached_tokens, 64);
+        let llama = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5},"timings":{"cache_n":90,"prompt_n":10}}"#;
+        assert_eq!(parse_sse_event(llama, &mut s).unwrap().usage.unwrap().cached_tokens, 90);
+        let none = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":null}}"#;
+        assert_eq!(parse_sse_event(none, &mut s).unwrap().usage.unwrap().cached_tokens, 0);
     }
 
     #[test]

@@ -295,6 +295,26 @@ backend that would not start; the dispatcher files those as `fe_panic` or
 `fe_error`. See
 [notes/2026-11-03-issues-surface.md](notes/2026-11-03-issues-surface.md).
 
+v34 (a stable prefix, dsh port plan Wave 2) stops rewriting the front of
+the history. `ContextSource` gains `PlanPolicy`, `PlanStatus`,
+`TodoReminder` and `RestartNotice`. The runtime context is appended on
+change instead of replaced, and plan mode leaves the system prompt.
+`EventKind` gains `JobStarted`, which lets a restart tell which jobs died.
+`TokenUsage` gains `cached_tokens`, `ttft_ms` and `model_ms`; old rows read
+as absent. `TurnRowDump` gains `perf` (`TurnPerf`: context, output, cached,
+first token, model time, tool time) for the trajectory's Statistics table.
+`CompactPolicy` gains `handoff`. `ForkSession` gains `before_seq` (fork
+just before a user message); the child's log carries
+`EventKind::Forked { from, through_seq }`, and `SessionDump` carries
+`inherited_through`. `SetSessionFolder { session_id, cwd }` moves a session
+through `EventKind::WorkingDirChanged`, which `SessionLog::cwd` folds over
+the header. A `Replace` span now removes the slice of
+the view between its two ends when both are in view, which a chained
+compaction needs; see
+[notes/2026-12-18-stable-prefix.md](notes/2026-12-18-stable-prefix.md).
+The tool-call dialects on branch `read-file-returns-the-file` also claimed
+v34; whichever merges second renumbers.
+
 ## On-disk surfaces (all at workspace root)
 
 `sica_core::paths::workspace_root()` walks up from the running executable looking for `Cargo.toml`, so in dev everything below resolves against the repo root:

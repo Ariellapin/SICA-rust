@@ -211,6 +211,9 @@ pub trait JobNotifier: Send + Sync {
     /// `None` when the model needs none (it killed the job itself).
     fn finished(&self, session_id: u64, job: &JobSummary, notice: Option<String>);
     fn changed(&self, session_id: u64);
+    /// A job started: the durable record that lets a restart say which
+    /// jobs died with the process (port plan 3.5).
+    fn started(&self, _session_id: u64, _id: &str, _kind: &str, _command: &str) {}
     /// `job-output` handed the model this settled job's end, so a notice
     /// for it that has not reached the model yet should not.
     fn withdraw(&self, _session_id: u64, _job_id: &str) {}
@@ -352,6 +355,11 @@ impl JobRegistry {
             });
         }
 
+        // Before the watcher exists, so the start is always told before the
+        // finish: a command that exits at once settles inside the task.
+        if let Some(n) = self.notifier.get() {
+            n.started(session_id, &id, kind, command);
+        }
         let registry = Arc::clone(self);
         let job_id = id.clone();
         tokio::spawn(async move {
