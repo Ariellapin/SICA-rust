@@ -49,6 +49,9 @@ pub const CHILD_EXCLUDED: &[&str] = &[
     crate::schedule::SCHEDULE_CREATE_NAME,
     crate::schedule::SCHEDULE_LIST_NAME,
     crate::schedule::SCHEDULE_DELETE_NAME,
+    crate::tasks::TASK_CREATE_NAME,
+    crate::tasks::TASK_LIST_NAME,
+    crate::tasks::TASK_EDIT_NAME,
     // A child's memory is its parent's business: what it learned reaches
     // the parent in its report, and the parent decides what to keep.
     crate::remember::REMEMBER_NAME,
@@ -300,6 +303,34 @@ impl Skill for ExitPlanMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A control's body runs in the hub, so a child that is offered one can
+    /// only fail with it. Scheduled tasks were offered until 2026-12-18.
+    #[test]
+    fn no_harness_control_is_offered_to_a_child() {
+        let controls: Vec<Box<dyn Skill>> = vec![
+            Box::new(TodoWrite),
+            Box::new(ExitPlanMode),
+            Box::new(crate::goal::CreateGoal),
+            Box::new(crate::goal::GetGoal),
+            Box::new(crate::goal::UpdateGoal),
+            Box::new(crate::schedule::ScheduleCreate),
+            Box::new(crate::schedule::ScheduleList),
+            Box::new(crate::schedule::ScheduleDelete),
+            Box::new(crate::tasks::TaskCreate),
+            Box::new(crate::tasks::TaskList),
+            Box::new(crate::tasks::TaskEdit),
+            Box::new(crate::remember::Remember),
+            Box::new(crate::remember::Recall),
+            Box::new(crate::remember::Forget),
+            Box::new(crate::dialect::SetDialect),
+        ];
+        for skill in &controls {
+            let name = skill.name();
+            assert!(is_control_skill(name), "{name} is not known as a control");
+            assert!(CHILD_EXCLUDED.contains(&name), "{name} is offered to a child");
+        }
+    }
 
     #[test]
     fn todo_items_validate_happy_path() {

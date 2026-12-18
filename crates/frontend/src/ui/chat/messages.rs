@@ -1052,7 +1052,8 @@ const MAX_CHIPS: usize = 6;
 
 /// Files this turn wrote, in call order and deduplicated.
 ///
-/// The turn's own successful `write-file` / `edit-file` calls are the record
+/// The turn's own successful `write-file` / `edit-file` / `apply-patch` calls
+/// are the record
 /// — the same rows the transcript already renders — so nothing has to be
 /// collected backend-side for the chips to be true. A failed call produced
 /// nothing and is left out.
@@ -1062,21 +1063,23 @@ fn produced_files(turn: &crate::app::Turn) -> Vec<String> {
         if !(chip.finished && chip.ok) {
             continue;
         }
-        if !matches!(chip.name.as_str(), "write-file" | "edit-file") {
+        if !matches!(chip.name.as_str(), "write-file" | "edit-file" | "apply-patch") {
             continue;
         }
-        let path = serde_json::from_str::<serde_json::Value>(&chip.args_json)
-            .ok()
-            .and_then(|v| {
-                v.get("path")
-                    .and_then(|p| p.as_str())
-                    .map(|p| p.trim().to_owned())
-            })
-            .unwrap_or_default();
-        if path.is_empty() || out.iter().any(|p| p == &path) {
+        let Ok(args) = serde_json::from_str::<serde_json::Value>(&chip.args_json) else {
             continue;
+        };
+        let paths = if chip.name == "apply-patch" {
+            agents::patch::input_arg(&args).map(agents::patch::produced).unwrap_or_default()
+        } else {
+            args.get("path").and_then(|p| p.as_str()).map(str::to_owned).into_iter().collect()
+        };
+        for path in paths {
+            let path = path.trim();
+            if !path.is_empty() && !out.iter().any(|p| p == path) {
+                out.push(path.to_owned());
+            }
         }
-        out.push(path);
     }
     out
 }
@@ -1615,6 +1618,28 @@ mod tests {
         assert_eq!(fold_title(&turn, false), "Completed in 12.0s · 1 read");
         turn.finish_reason = Some("error: 500".into());
         assert_eq!(fold_title(&turn, false), "Failed after 12.0s · 1 read");
+    }
+
+    /// A patch names its files in its text: what it added or changed is
+    /// produced, a moved file under its new name, a deleted one not.
+    #[test]
+    fn a_patch_produces_the_files_it_leaves_behind() {
+        use crate::app::{ToolChip, Turn};
+        let patch = "*** Begin Patch\n*** Add File: new.txt\n+hi\n*** Update File: old.rs\n\
+                     *** Move to: moved.rs\n@@\n-a\n+b\n*** Delete File: gone.txt\n*** End Patch";
+        let mut turn = Turn::new(1, 1);
+        let mut call = |name: &str, args: serde_json::Value, ok: bool| {
+            turn.tool_chips.push(ToolChip {
+                args_json: args.to_string(),
+                finished: true,
+                ok,
+                ..ToolChip::named(name)
+            });
+        };
+        call("write-file", serde_json::json!({"path": "new.txt", "content": "x"}), true);
+        call("apply-patch", serde_json::json!({"input": patch}), true);
+        call("apply-patch", serde_json::json!({"input": patch.replace("new.txt", "failed.txt")}), false);
+        assert_eq!(produced_files(&turn), ["new.txt", "moved.rs"]);
     }
 
     /// Several images are a set rather than a subject.

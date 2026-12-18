@@ -307,6 +307,19 @@ pub fn touched(input: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// The files a patch creates or changes, where they are afterwards: a moved
+/// one under its new name, a deleted one not at all.
+pub fn produced(input: &str) -> Vec<String> {
+    let Ok(ops) = parse(input) else { return Vec::new() };
+    ops.into_iter()
+        .filter_map(|op| match op {
+            Op::Add { path, .. } => Some(path),
+            Op::Delete { .. } => None,
+            Op::Update { path, move_to, .. } => Some(move_to.unwrap_or(path)),
+        })
+        .collect()
+}
+
 /// The patch text of a call: `input`, or `patch`, the name the argument
 /// had first and that models still send.
 pub fn input_arg(args: &Value) -> Option<&str> {

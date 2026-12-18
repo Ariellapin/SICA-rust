@@ -5511,6 +5511,7 @@ fn is_fs_skill(name: &str) -> bool {
         agents::builtins::READ_FILE_NAME
             | agents::builtins::WRITE_FILE_NAME
             | agents::builtins::EDIT_FILE_NAME
+            | agents::patch::APPLY_PATCH_NAME
     )
 }
 
@@ -7180,6 +7181,15 @@ mod tests {
         // Large windows do not overflow the arithmetic.
         assert!(at_ceiling(u32::MAX - 1, u32::MAX));
         assert!(!at_ceiling(1_000_000, 1_048_576 * 4));
+    }
+
+    /// A patch can change `AGENTS.md` as `edit-file` can.
+    #[test]
+    fn every_file_tool_rereads_the_instruction_files() {
+        for name in ["read-file", "write-file", "edit-file", "apply-patch"] {
+            assert!(is_fs_skill(name), "{name}");
+        }
+        assert!(!is_fs_skill("grep"));
     }
 
     #[test]
