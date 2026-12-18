@@ -13,6 +13,7 @@
 //! livecheck fork <base_url>                   what a forked agent costs to start
 //! livecheck patch <base_url>                  the apply-patch eval suite (D4)
 //! livecheck schedule <base_url>               a task the model sets up, then runs
+//! livecheck tools <base_url>                  who is offered which tool, and what a patch touches
 //! ```
 //!
 //! **prefix** sends one cold question and then follow-ups over a seeded
@@ -41,6 +42,11 @@
 //! **schedule** asks in plain words for a recurring task, reads what the
 //! model stored, then runs it: a new session has to open and do the work
 //! (Wave 5).
+//!
+//! **tools** runs three requests and reads the logs: an agent delegated to
+//! while scheduled tasks are on is not offered them; a patch of `AGENTS.md`
+//! puts the new text in front of the model; a `run-code` program is not
+//! offered the memory tools, which the model calls directly.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -625,6 +631,160 @@ async fn schedule(base_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A backend with one opt-in tool doc on, over `files` in its work folder.
+/// The first start lays out the scratch root; the doc is read at the second.
+async fn start_with(
+    base_url: &str,
+    tag: &str,
+    doc: Option<(&str, &str)>,
+    files: &[(&str, &str)],
+    options: LlmOptions,
+) -> Result<Backend> {
+    let mut be = Backend::start(base_url, tag, seeded_log(0, ""), options.clone()).await?;
+    be.close().await;
+    let root = be.root.clone();
+    if let Some((stem, body)) = doc {
+        std::fs::write(root.join(format!("skills/{stem}.md")), body)?;
+    }
+    for (name, text) in files {
+        std::fs::write(root.join("work").join(name), text)?;
+    }
+    Backend::start_in(base_url, tag, root, options).await
+}
+
+/// Send one prompt, shut the backend down and hand back the session's rows.
+async fn one_request(be: &mut Backend, prompt: &str) -> Result<Vec<serde_json::Value>> {
+    let (tools, answer) = ask(be, prompt).await?;
+    println!("livecheck:   tools {tools:?}");
+    println!("livecheck:   said: {}", answer.trim().replace('\n', " "));
+    be.close().await;
+    Ok(read_rows(&be.root.join(format!("sessions/{SESSION}.jsonl"))))
+}
+
+/// One field of a log's first request envelope.
+fn envelope<'a>(rows: &'a [serde_json::Value], field: &str) -> Result<&'a str> {
+    let row = rows.iter().find(|r| r["type"] == "request_envelope").context("no request envelope")?;
+    Ok(row[field].as_str().unwrap_or(""))
+}
+
+/// Where in the log `skill` first succeeded.
+fn succeeded(rows: &[serde_json::Value], skill: &str) -> Result<usize> {
+    rows.iter()
+        .position(|r| r["type"] == "tool_result" && r["skill"] == skill && r["ok"] == true)
+        .with_context(|| format!("{skill} never succeeded"))
+}
+
+async fn child_tools(be: &mut Backend) -> Result<()> {
+    let rows = one_request(
+        be,
+        "Use the subagent tool exactly once: have an agent find which .txt file in the working \
+         directory mentions a heron, and report the file name. Then tell me.",
+    )
+    .await?;
+    let children = agent_logs(&be.root)?;
+    let [child] = &children[..] else { bail!("expected one agent, found {}", children.len()) };
+    let (parent, child_prompt) = (envelope(&rows, "system")?, envelope(child, "system")?);
+    for name in ["scheduled-task-create", "scheduled-task-list", "scheduled-task-edit"] {
+        anyhow::ensure!(parent.contains(name), "{name} is off: this run proves nothing");
+        anyhow::ensure!(!child_prompt.contains(name), "the agent is offered {name}");
+    }
+    anyhow::ensure!(child_prompt.contains("read-file"), "the agent's prompt lists no tools");
+    anyhow::ensure!(child.iter().any(|r| r["type"] == "tool_result" && r["ok"] == true), "the agent did no work");
+    Ok(())
+}
+
+async fn patch_effects(be: &mut Backend) -> Result<()> {
+    let rows = one_request(
+        be,
+        "Read AGENTS.md. Then make one apply-patch call (not edit-file or write-file) that \
+         changes `alpha` to `bravo` in AGENTS.md and adds a new file colors.txt with the single \
+         line `blue`. Then tell me it is done.",
+    )
+    .await?;
+    let at = succeeded(&rows, "apply-patch")?;
+    // Right after the result: a later `read-file` would refresh them too.
+    let next = rows[at + 1..]
+        .iter()
+        .take_while(|r| r["type"] != "assistant_message")
+        .any(|r| r["source"]["kind"] == "instructions" && r["content"].as_str().is_some_and(|c| c.contains("bravo")));
+    anyhow::ensure!(next, "the model was not given the new AGENTS.md");
+    let call = rows[..at].iter().rev().find(|r| r["type"] == "tool_call").context("no call")?;
+    let args: serde_json::Value = serde_json::from_str(call["args_json"].as_str().unwrap_or(""))?;
+    let produced = agents::patch::input_arg(&args).map(agents::patch::produced).unwrap_or_default();
+    println!("livecheck:   produced {produced:?}");
+    for name in ["AGENTS.md", "colors.txt"] {
+        anyhow::ensure!(produced.iter().any(|p| p.ends_with(name)), "{name} is not listed as produced");
+        anyhow::ensure!(be.root.join("work").join(name).is_file(), "{name} is not on disk");
+    }
+    Ok(())
+}
+
+async fn program_tools(be: &mut Backend) -> Result<()> {
+    let rows = one_request(
+        be,
+        "With one run-code program, read alpha.txt and beta.txt and print both. Then remember \
+         for this project at what time the bridge opens. Then tell me what the files say.",
+    )
+    .await?;
+    let (system, direct) = (envelope(&rows, "system")?, envelope(&rows, "tools")?);
+    anyhow::ensure!(system.contains("- `read_file("), "the prompt lists no program functions");
+    for name in ["remember", "recall", "forget"] {
+        anyhow::ensure!(!system.contains(&format!("- `{name}(")), "a program is offered {name}");
+        anyhow::ensure!(direct.contains(&format!("\"{name}\"")), "{name} is not offered directly");
+    }
+    succeeded(&rows, "run-code")?;
+    succeeded(&rows, "remember")?;
+    let kept = std::fs::read_to_string(be.root.join("memories/long-term.json")).unwrap_or_default();
+    anyhow::ensure!(kept.contains("bridge"), "the fact is not in long-term memory");
+    Ok(())
+}
+
+async fn tools(base_url: &str) -> Result<()> {
+    const FILES: &[(&str, &str)] = &[
+        ("alpha.txt", "The bridge opens at nine."),
+        ("beta.txt", "A heron was seen by the north sluice."),
+    ];
+    let mut failed = 0;
+    for tag in ["child", "patch-effects", "program"] {
+        println!("livecheck: {tag}");
+        let options = LlmOptions::default();
+        let (mut be, result) = match tag {
+            "child" => {
+                let doc = (agents::tasks::TASKS_DOC_STEM, agents::tasks::TASKS_SEED_MD);
+                let mut be = start_with(base_url, tag, Some(doc), FILES, options).await?;
+                let result = child_tools(&mut be).await;
+                (be, result)
+            }
+            "patch-effects" => {
+                let doc = (agents::patch::APPLY_PATCH_DOC_STEM, agents::patch::APPLY_PATCH_SEED_MD);
+                let files = [("AGENTS.md", "# Project\n\nThe release code name is alpha.\n")];
+                let mut be = start_with(base_url, tag, Some(doc), &files, options).await?;
+                let result = patch_effects(&mut be).await;
+                (be, result)
+            }
+            _ => {
+                let options = LlmOptions { tool_mode: protocol::ToolMode::Ptc, ..options };
+                let mut be = start_with(base_url, tag, None, FILES, options).await?;
+                let result = program_tools(&mut be).await;
+                (be, result)
+            }
+        };
+        match result {
+            Ok(()) => {
+                println!("livecheck: {tag} OK");
+                be.discard();
+            }
+            Err(e) => {
+                failed += 1;
+                be.close().await;
+                println!("livecheck: {tag} FAILED — {e:#} (kept: {})", be.root.display());
+            }
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} of 3 failed");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -637,8 +797,9 @@ async fn main() -> Result<()> {
         (Some("fork"), Some(url)) => fork(url).await,
         (Some("patch"), Some(url)) => patch(url).await,
         (Some("schedule"), Some(url)) => schedule(url).await,
+        (Some("tools"), Some(url)) => tools(url).await,
         _ => bail!(
-            "usage: livecheck prefix|compact|delegate|background|fork|patch|schedule <base_url> [count]"
+            "usage: livecheck prefix|compact|delegate|background|fork|patch|schedule|tools <base_url> [count]"
         ),
     }
 }
