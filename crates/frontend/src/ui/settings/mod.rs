@@ -345,10 +345,7 @@ pub fn set_toml_key<T: serde::de::DeserializeOwned>(
             out.push_str(&format!("{key} = {value}\n"));
             written = true;
         }
-        let is_key = trimmed
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if is_key && !written {
+        if sets_key(line, key) && !written {
             out.push_str(&format!("{key} = {value}"));
             written = true;
         } else {
@@ -365,15 +362,17 @@ pub fn set_toml_key<T: serde::de::DeserializeOwned>(
     sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Whether a config file's line is `key = …`.
+fn sets_key(line: &str, key: &str) -> bool {
+    line.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
 /// Take `key` out of a config file, keeping every other line. A key that is
 /// not there is already what was asked for.
 pub fn remove_toml_key(path: &std::path::Path, key: &str) -> Result<(), String> {
     let Ok(text) = std::fs::read_to_string(path) else { return Ok(()) };
-    let is_key = |line: &str| {
-        line.trim_start().strip_prefix(key).is_some_and(|r| r.trim_start().starts_with('='))
-    };
     let out: String =
-        text.lines().filter(|l| !is_key(l)).map(|l| format!("{l}\n")).collect();
+        text.lines().filter(|l| !sets_key(l, key)).map(|l| format!("{l}\n")).collect();
     toml::from_str::<toml::Table>(&out)
         .map_err(|e| format!("{} would not parse: {e}", path.display()))?;
     sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())

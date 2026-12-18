@@ -69,18 +69,6 @@ Rename this file to `schedule.md.off` (or use Settings › Integrations) to
 turn the tools off; the backend reads it at startup.
 ";
 
-/// Seed `skills/schedule.md.off` when neither it nor `schedule.md` exists.
-/// Off by default, never overwritten.
-pub fn seed_default(dir: &std::path::Path) -> std::io::Result<()> {
-    let on = dir.join(format!("{SCHEDULE_DOC_STEM}.md"));
-    let off = dir.join(format!("{SCHEDULE_DOC_STEM}.md.off"));
-    if !on.exists() && !off.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(&off, SCHEDULE_SEED_MD)?;
-    }
-    Ok(())
-}
-
 pub const SCHEDULE_CREATE_NAME: &str = "schedule-create";
 pub const SCHEDULE_LIST_NAME: &str = "schedule-list";
 pub const SCHEDULE_DELETE_NAME: &str = "schedule-delete";
@@ -349,7 +337,7 @@ pub fn view_line(
     )
 }
 
-fn unreachable(name: &str) -> SkillOutcome {
+pub(crate) fn unreachable(name: &str) -> SkillOutcome {
     SkillOutcome {
         ok:      false,
         summary: format!("`{name}` runs in the session loop, not through a sub-agent"),

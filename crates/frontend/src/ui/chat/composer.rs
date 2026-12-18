@@ -929,16 +929,14 @@ fn handle_escape(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// Earlier prompts of this session, newest first, consecutive repeats once.
-fn earlier_prompts(app: &App) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for t in app.chat.turns.iter().rev() {
-        if t.notice.is_some() || t.user.trim().is_empty() {
-            continue;
-        }
-        if out.last() != Some(&t.user) {
-            out.push(t.user.clone());
-        }
-    }
+fn earlier_prompts(turns: &[crate::app::Turn]) -> Vec<&str> {
+    let mut out: Vec<&str> = turns
+        .iter()
+        .rev()
+        .filter(|t| t.notice.is_none() && !t.user.trim().is_empty())
+        .map(|t| t.user.as_str())
+        .collect();
+    out.dedup();
     out
 }
 
@@ -966,7 +964,10 @@ pub(crate) fn step_recall(cur: Option<usize>, len: usize, up: bool, down: bool) 
 /// Only an empty draft, or one still holding exactly the prompt recalled,
 /// browses: anything the user typed is theirs and the arrows move the caret.
 fn recall_prompt(app: &mut App, ui: &mut egui::Ui) {
-    let prompts = earlier_prompts(app);
+    if app.chat.recall.is_none() && !app.chat.draft.is_empty() {
+        return;
+    }
+    let prompts = earlier_prompts(&app.chat.turns);
     let recalled = app.chat.recall.and_then(|i| prompts.get(i));
     let browsing = app.chat.draft.is_empty() || recalled.is_some_and(|p| *p == app.chat.draft);
     if !browsing {
@@ -984,7 +985,7 @@ fn recall_prompt(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     app.chat.recall = next;
-    app.chat.draft = next.map(|i| prompts[i].clone()).unwrap_or_default();
+    app.chat.draft = next.map(|i| prompts[i].to_string()).unwrap_or_default();
     let id = egui::Id::new("chat_input_field");
     let ctx = ui.ctx().clone();
     let mut state = egui::widgets::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();

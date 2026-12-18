@@ -429,8 +429,8 @@ impl JobRegistry {
             // tell, and the output must stay unread for `job-output`.
             let announce = self.notifier.get().is_some() && job.status != JobStatus::Killed;
             let notice = announce.then(|| {
-                let unread = job.produced - job.read_mark;
-                let mut summary = job.summary();
+                let summary = job.summary();
+                let unread = summary.unread;
                 // Short output travels in the notice itself, and then counts
                 // as read: a later `job-output` would only repeat it.
                 if unread > 0 && (unread as usize) < NOTICE_INLINE_BYTES {
@@ -445,7 +445,6 @@ impl JobRegistry {
                         }
                     }
                 }
-                summary.unread = unread;
                 completion_notice(&summary, None)
             });
             let _ = job.done.send(true);
@@ -498,6 +497,12 @@ impl JobRegistry {
         Some(read)
     }
 
+    /// Whether [`read`](Self::read) has shown the model that the job ended.
+    pub fn collected(&self, session_id: u64, id: &str) -> bool {
+        let g = self.by_session.lock().expect("jobs mutex");
+        g.get(&session_id).is_some_and(|v| v.iter().any(|j| j.id == id && j.collected))
+    }
+
     /// The last `max` bytes a job printed and how it stands, for a person
     /// watching. Nothing is marked read, so the model misses none of it.
     pub fn tail(&self, session_id: u64, id: &str, max: usize) -> Option<(String, JobStatus)> {
@@ -510,7 +515,7 @@ impl JobRegistry {
     /// Wait for a job to settle, for `limit`, or for the person to speak,
     /// whichever comes first.
     pub async fn wait(&self, session_id: u64, id: &str, limit: std::time::Duration) -> WaitEnd {
-        let done = {
+        let mut done = {
             let g = self.by_session.lock().expect("jobs mutex");
             match g.get(&session_id).and_then(|v| v.iter().find(|j| j.id == id)) {
                 Some(job) => job.done.subscribe(),
@@ -518,8 +523,6 @@ impl JobRegistry {
             }
         };
         let mut spoke = self.spoke_channel(session_id).subscribe();
-        spoke.mark_unchanged();
-        let mut done = done;
         tokio::select! {
             r = done.wait_for(|d| *d) => match r {
                 Ok(_) => WaitEnd::Settled,
@@ -593,12 +596,34 @@ where
     }
 }
 
+/// How a result names the job a command became: started in the background,
+/// or moved there when it outlived its wait. The id follows, then a
+/// backtick; [`job_id_in`] reads it back.
+pub const STARTED_JOB: &str = "started job `";
+pub const MOVED_JOB: &str = "moved to background job `";
+
+/// The job a `run-cli` / `run-pwsh` result says its command became.
+pub fn job_id_in(result: &str) -> Option<&str> {
+    let (_, named) = [STARTED_JOB, MOVED_JOB].iter().find_map(|lead| result.split_once(lead))?;
+    named.split_once('`').map(|(id, _)| id)
+}
+
+/// How every completion notice for job `id` begins.
+fn notice_lead(id: &str) -> String {
+    format!("Background job `{id}` ")
+}
+
+/// Whether `content` is the completion notice of job `id`.
+pub fn is_notice_for(content: &str, id: &str) -> bool {
+    content.starts_with(&notice_lead(id))
+}
+
 /// The sentence a finished job puts into its session's inbox. `inline` is
 /// its unread output when that is short enough to travel with it.
 pub fn completion_notice(job: &JobSummary, inline: Option<&str>) -> String {
     let head = format!(
-        "Background job `{}` ({}) {}. Command: {}",
-        job.id,
+        "{}({}) {}. Command: {}",
+        notice_lead(&job.id),
         job.kind,
         job.status.label(),
         job.command,

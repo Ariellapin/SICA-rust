@@ -43,10 +43,7 @@ impl Candidate {
             true => "names no command".to_string(),
             false => "is reached by URL, which this app cannot do yet".to_string(),
         });
-        let name = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
+        let name = crate::mcp::clean_name(name);
         Self { name, from, command, args, env, problem }
     }
 

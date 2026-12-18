@@ -65,15 +65,19 @@ impl ShellConfig {
             && SENSITIVE.iter().any(|s| upper.contains(s))
             && !self.allow_env.iter().any(|a| a.trim().eq_ignore_ascii_case(name))
     }
+
+    /// The variables of this process a command does not get, by name.
+    pub fn withheld(&self) -> Vec<String> {
+        std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| self.withholds(name))
+            .collect()
+    }
 }
 
-/// The variables of this process a command does not get, by name.
-pub fn withheld() -> Vec<String> {
-    let cfg = ShellConfig::load().0;
-    std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| cfg.withholds(name))
-        .collect()
+/// [`ShellConfig::withheld`] for the settings as they are on disk now.
+fn withheld() -> Vec<String> {
+    ShellConfig::load().0.withheld()
 }
 
 pub fn scrub(cmd: &mut Command) {

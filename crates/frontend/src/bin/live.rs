@@ -24,19 +24,15 @@
 //! working folder all live under `%TEMP%\sica-live-<pid>`, which is left in
 //! place so the full log can be read afterwards.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use futures::{SinkExt, StreamExt};
-use interprocess::local_socket::{
-    tokio::{prelude::*, Stream as IpcStream},
-    GenericNamespaced, ToNsName,
-};
-use protocol::{Event, Frame, LlmOptions, LlmState, Payload, Request, Response, ToolDialect, ToolMode};
+use protocol::{Event, LlmOptions, LlmState, Payload, Request, Response, ToolDialect, ToolMode};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+mod support;
+use support::{read_frame, read_rows, send};
 
 /// A real model thinking on a local GPU is slow; this is a ceiling against
 /// a hang, not an expectation.
@@ -94,46 +90,6 @@ fn parse_args() -> Result<Args> {
     }
     anyhow::ensure!(!a.prompts.is_empty(), "live: give at least one prompt");
     Ok(a)
-}
-
-fn backend_exe() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest.parent().unwrap().parent().unwrap();
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    root.join("target").join("debug").join(format!("backend{ext}"))
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)?.flatten() {
-        let (src, dst) = (entry.path(), to.join(entry.file_name()));
-        if src.is_dir() {
-            copy_tree(&src, &dst)?;
-        } else {
-            std::fs::copy(&src, &dst)?;
-        }
-    }
-    Ok(())
-}
-
-async fn read_frame<R>(reader: &mut FramedRead<R, LengthDelimitedCodec>) -> Result<Frame>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let bytes = reader
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("backend closed the pipe"))??;
-    Ok(Frame::decode(&bytes)?)
-}
-
-/// The rows of the session log, one JSON value each.
-fn read_rows(path: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
 }
 
 fn row_type(row: &serde_json::Value) -> &str {
@@ -217,15 +173,14 @@ fn print_rows(rows: &[serde_json::Value], full: bool) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
-    let exe = backend_exe();
-    anyhow::ensure!(exe.exists(), "backend not built: {}", exe.display());
+    let exe = support::backend_exe("debug")?;
 
     let scratch = std::env::temp_dir().join(format!("sica-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let work = scratch.join("work");
     std::fs::create_dir_all(&work)?;
     match &args.workspace {
-        Some(dir) => copy_tree(dir, &work)?,
+        Some(dir) => support::copy_tree(dir, &work)?,
         None => std::fs::write(
             work.join("notes.txt"),
             "The launch code word is PELICAN.\nThe meeting moved to Thursday at 14:30.\n",
@@ -233,44 +188,8 @@ async fn main() -> Result<()> {
     }
 
     let pipe_name = format!(r"\\.\pipe\sica-rust-live-{}", std::process::id());
-    let mut child = Command::new(&exe)
-        .arg("--ipc")
-        .arg(&pipe_name)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
-        .env(sica_core::paths::WORKSPACE_ROOT_ENV, &scratch)
-        .env(sica_core::paths::WORKING_DIR_ENV, &work)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-
-    let raw = pipe_name.strip_prefix(r"\\.\pipe\").unwrap();
-    let mut stream: Option<IpcStream> = None;
-    for _ in 0..100 {
-        let ns = raw.to_ns_name::<GenericNamespaced>()?;
-        match IpcStream::connect(ns).await {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-    let Some(stream) = stream else { bail!("live: could not connect to the backend") };
-    let (r, w) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(r, LengthDelimitedCodec::new());
-    let mut writer = FramedWrite::new(w, LengthDelimitedCodec::new());
-    writer
-        .send(
-            Frame {
-                id:      0,
-                payload: Payload::ClientHello { protocol_version: protocol::PROTOCOL_VERSION },
-            }
-            .encode()?
-            .into(),
-        )
-        .await?;
+    let mut child = support::backend(&exe, &pipe_name, &scratch, &work).spawn()?;
+    let (mut reader, mut writer) = support::connect(&pipe_name).await?;
 
     // Connect the provider and wait until it is ready (or says why not).
     let options = LlmOptions {
@@ -280,18 +199,13 @@ async fn main() -> Result<()> {
         max_tokens:   args.max_tokens,
         ..LlmOptions::default()
     };
-    writer
-        .send(
-            Frame::request(1, Request::ConnectLlm {
-                base_url: args.base_url.clone(),
-                model:    args.model.clone(),
-                api_key:  None,
-                options,
-            })
-            .encode()?
-            .into(),
-        )
-        .await?;
+    let connect = Request::ConnectLlm {
+        base_url: args.base_url.clone(),
+        model:    args.model.clone(),
+        api_key:  None,
+        options,
+    };
+    send(&mut writer, 1, connect).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let frame = tokio::time::timeout_at(deadline, read_frame(&mut reader))
@@ -315,9 +229,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    writer
-        .send(Frame::request(2, Request::NewSession { workspace_id: None }).encode()?.into())
-        .await?;
+    send(&mut writer, 2, Request::NewSession { workspace_id: None }).await?;
     let session_id = loop {
         let frame = read_frame(&mut reader).await?;
         if let Payload::Response(Response::SessionCreated { id }) = frame.payload {
@@ -330,17 +242,9 @@ async fn main() -> Result<()> {
     let mut next_id = 3u64;
     let mut printed = 0usize;
     for prompt in &args.prompts {
-        writer
-            .send(
-                Frame::request(next_id, Request::SendUserMessage {
-                    session_id,
-                    text: prompt.clone(),
-                    images: Vec::new(),
-                })
-                .encode()?
-                .into(),
-            )
-            .await?;
+        let message =
+            Request::SendUserMessage { session_id, text: prompt.clone(), images: Vec::new() };
+        send(&mut writer, next_id, message).await?;
         next_id += 1;
         let hard = tokio::time::Instant::now() + TURN_TIMEOUT;
         let mut ended_at: Option<tokio::time::Instant> = None;
@@ -379,9 +283,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    writer
-        .send(Frame::request(next_id, Request::Shutdown).encode()?.into())
-        .await?;
+    send(&mut writer, next_id, Request::Shutdown).await?;
     let _ = writer.get_mut().shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     println!("live: done — scratch tree kept at {}", scratch.display());

@@ -1407,15 +1407,15 @@ impl ChatHub {
         }
     }
 
-    /// Adopt the job registry the skills were built with. Without this the
-    /// hub would hold an empty registry of its own and never see the jobs
-    /// the shell skills actually start.
     /// Adopt the hook configuration `main.rs` loaded and reported.
     pub fn with_hooks(mut self, hooks: Arc<hooks::HookConfig>) -> Self {
         self.hooks = hooks;
         self
     }
 
+    /// Adopt the job registry the skills were built with. Without this the
+    /// hub would hold an empty registry of its own and never see the jobs
+    /// the shell skills actually start.
     pub fn with_jobs(mut self, jobs: Arc<agents::JobRegistry>) -> Self {
         self.jobs = jobs;
         self
@@ -1425,11 +1425,7 @@ impl ChatHub {
         let g = self.sessions.lock().await;
         let scheduled = self.schedules.lock().await;
         let tasks = self.tasks.list();
-        let has_task = |id: u64| {
-            tasks.iter().any(|t| {
-                t.status == protocol::TaskStatus::Active && t.target.session() == Some(id)
-            })
-        };
+        let has_task = |id: u64| tasks.iter().any(|t| t.delivers_to(id));
         let mut out: Vec<SessionMeta> = g
             .values()
             // A child leaves the list with its parent.
@@ -1438,17 +1434,13 @@ impl ChatHub {
                     && !s.delegated_from().is_some_and(|(p, ..)| g.get(&p).is_some_and(|p| p.archived()))
             })
             .map(|s| SessionMeta {
-                id: s.id,
-                title: s.title(),
-                created_at: s.created_at(),
-                updated_at: s.updated_at(),
-                cwd: s.cwd(),
                 scheduled: scheduled.get(&s.id).is_some_and(|r| !r.is_empty()) || has_task(s.id),
                 child_of: s.delegated_from().map(|(parent, name, call_seq)| protocol::ChildOf {
                     session_id: parent,
                     name: name.to_string(),
                     call_seq,
                 }),
+                ..session_meta(s)
             })
             .collect();
         out.sort_by_key(|s| s.created_at);
@@ -1810,9 +1802,6 @@ impl ChatHub {
         removed
     }
 
-    /// Give a session a title of the user's own (§4.2). The auto-titler
-    /// only writes over the title it wrote itself, so this pins it without a
-    /// separate flag.
     /// Move a session to `cwd` (port plan 3.2). Refused while a turn runs:
     /// a tool mid-flight resolved its paths against the old folder. The
     /// runtime context names the new folder at the next turn, appended
@@ -1856,6 +1845,9 @@ impl ChatHub {
         ))
     }
 
+    /// Give a session a title of the user's own (§4.2). The auto-titler
+    /// only writes over the title it wrote itself, so this pins it without a
+    /// separate flag.
     pub async fn rename_session(&self, id: u64, title: &str) -> bool {
         let title = title.trim();
         if title.is_empty() {
@@ -2042,15 +2034,7 @@ impl ChatHub {
         let mut out: Vec<SessionMeta> = g
             .values()
             .filter(|s| s.archived())
-            .map(|s| SessionMeta {
-                id: s.id,
-                title: s.title(),
-                created_at: s.created_at(),
-                updated_at: s.updated_at(),
-                cwd: s.cwd(),
-                scheduled: false,
-                child_of: None,
-            })
+            .map(session_meta)
             .collect();
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         out
@@ -4543,8 +4527,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
             enum Next {
                 Followup(String, Vec<UserImage>),
                 AutoContinue(String),
-                GoalRound(Goal),
-                Wake,
+                Machine(MachineNext),
                 Idle,
             }
             let next = {
@@ -4572,11 +4555,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     // unfinished *and* burn a round.
                     Next::AutoContinue(prompt)
                 } else {
-                    match hub.machine_next(session_id).await {
-                        Some(MachineNext::Round(goal)) => Next::GoalRound(goal),
-                        Some(MachineNext::Wake) => Next::Wake,
-                        None => Next::Idle,
-                    }
+                    hub.machine_next(session_id).await.map_or(Next::Idle, Next::Machine)
                 };
                 if mine && matches!(next, Next::Idle) {
                     guard.remove(&session_id);
@@ -4623,13 +4602,10 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 }
                 // Round driver (§12.3): with an active, armed goal and
                 // rounds left, going idle opens the next round instead of
-                // ending the session's work.
-                Next::GoalRound(goal) => {
-                    hub.run_machine(session_id, MachineNext::Round(goal)).await;
-                }
-                // A job or an agent ended between this turn's last request
-                // and now (D1): its notice is waiting, so go on reading.
-                Next::Wake => hub.run_machine(session_id, MachineNext::Wake).await,
+                // ending the session's work. Or a job or an agent ended
+                // between this turn's last request and now (D1): its notice
+                // is waiting, so go on reading.
+                Next::Machine(machine) => hub.run_machine(session_id, machine).await,
                 Next::Idle => {}
             }
 
@@ -4871,6 +4847,19 @@ impl agents::subagent::RunNotifier for WorkflowBridge {
     }
 }
 
+/// A session's row as its own log has it.
+fn session_meta(s: &SessionLog) -> SessionMeta {
+    SessionMeta {
+        id: s.id,
+        title: s.title(),
+        created_at: s.created_at(),
+        updated_at: s.updated_at(),
+        cwd: s.cwd(),
+        scheduled: false,
+        child_of: None,
+    }
+}
+
 /// What a session does next on its own. See [`ChatHub::machine_next`].
 enum MachineNext {
     Round(Goal),
@@ -4929,7 +4918,7 @@ impl agents::subagent::ChildSessions for ChildBridge {
             g.get(&own_log).is_some_and(|s| {
                 s.events.iter().rev().take_while(|e| e.ts >= since).any(|e| {
                     matches!(&e.kind, EventKind::ToolResult { ok: true, skill, .. }
-                        if !skill.starts_with("task-"))
+                        if !agents::board::is_board_tool(skill))
                 })
             })
         });
@@ -5320,27 +5309,32 @@ fn prompt_settings() -> PromptSettings {
 /// policy and the current status back together. A session that was never
 /// in plan mode carries neither. Returns `true` when anything landed.
 fn reconcile_plan_context(log: &mut SessionLog, active: bool) -> bool {
-    use agents::prompt::{PLAN_ACTIVE, PLAN_INACTIVE, PLAN_POLICY_INTRO};
     let entries = log.derive_surface();
+    reconcile_plan_in(log, &entries, active)
+}
+
+/// [`reconcile_plan_context`] for a caller that has derived the surface.
+fn reconcile_plan_in(log: &mut SessionLog, entries: &[SurfaceEntry], active: bool) -> bool {
+    use agents::prompt::{PLAN_ACTIVE, PLAN_INACTIVE, PLAN_POLICY_INTRO};
     let policy_in_view = entries.iter().any(|e| matches!(e.context, Some(ContextSource::PlanPolicy)));
     let status_in_view = entries
         .iter()
         .rev()
         .find(|e| matches!(e.context, Some(ContextSource::PlanStatus)))
         .map(|e| e.message.content.contains(PLAN_ACTIVE));
+    // With the policy out of view and the mode off, a status line would
+    // talk about instructions the model cannot see.
+    if !active && !policy_in_view {
+        return false;
+    }
     let mut landed = false;
-    if active && !policy_in_view {
+    if !policy_in_view {
         log.append(EventKind::ContextInjected {
             surface: SurfaceOp::Append,
             source: ContextSource::PlanPolicy,
             content: format!("{PLAN_POLICY_INTRO}\n\n{}", plan_policy_text().trim()),
         });
         landed = true;
-    }
-    // With the policy out of view and the mode off, a status line would
-    // talk about instructions the model cannot see.
-    if !active && !policy_in_view {
-        return landed;
     }
     if landed || status_in_view != Some(active) {
         log.append(EventKind::ContextInjected {
@@ -6849,10 +6843,10 @@ async fn build_history(
         // view: after a compaction folded it, or a plan-mode switch since
         // the last hop (`exit-plan-mode` lands mid-turn). Both append, so
         // nothing already sent changes.
-        let mut landed = reconcile_plan_context(log, plan_active);
+        let mut entries = log.derive_surface();
+        let mut landed = reconcile_plan_in(log, &entries, plan_active);
         landed |= remind_stale_todos(log);
-        if !log
-            .derive_surface()
+        if !entries
             .iter()
             .any(|e| matches!(e.context, Some(ContextSource::RuntimeContext)))
         {
@@ -6863,8 +6857,9 @@ async fn build_history(
             if let Err(e) = sessions_store::flush(log) {
                 warn!(error = %e, session_id, "flush session (context re-attach) failed");
             }
+            entries = log.derive_surface();
         }
-        (log.derive_surface(), log.cwd())
+        (entries, log.cwd())
     };
     let cwd = cwd.unwrap_or_else(sica_core::paths::working_dir);
     let messages: Vec<Message> = entries.iter().map(|e| e.message.clone()).collect();

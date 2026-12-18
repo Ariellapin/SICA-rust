@@ -109,9 +109,12 @@ fn draw_one(
         suffix,
     );
     let resp = out.response.on_hover_text(hover_of(chip));
-    if let Some(path) = file_of(chip) {
-        let full = app.session_workspace().1.join(path);
-        super::file_menu::on_secondary(app, &resp, full, true);
+    // Asked first: finding the file parses the call's whole arguments.
+    if resp.secondary_clicked() {
+        if let Some(path) = file_of(chip) {
+            let full = app.session_workspace().1.join(path);
+            super::file_menu::on_secondary(app, &resp, full, true);
+        }
     }
     if out.clicked || resp.clicked() {
         if let Some(c) = app.chat.turns[turn_idx]
@@ -271,7 +274,7 @@ fn failed_exit(chip: &ToolChip) -> Option<i32> {
     if !chip.finished || !matches!(chip.name.as_str(), "run-cli" | "run-pwsh") {
         return None;
     }
-    parse_shell(result_of(chip)).map(|sh| sh.exit).filter(|code| *code != 0)
+    shell_head(result_of(chip)).map(|(exit, _)| exit).filter(|code| *code != 0)
 }
 
 /// The file a call was about, as the model named it.
@@ -289,11 +292,7 @@ fn job_of(chip: &ToolChip) -> Option<&str> {
     if !chip.finished || !chip.ok || !matches!(chip.name.as_str(), "run-cli" | "run-pwsh") {
         return None;
     }
-    let named = ["started job `", "moved to background job `"]
-        .iter()
-        .find_map(|lead| result_of(chip).split_once(lead))?
-        .1;
-    named.split_once('`').map(|(id, _)| id)
+    agents::jobs::job_id_in(result_of(chip))
 }
 
 /// What a job printed last, read again every second while it runs (port
@@ -954,15 +953,19 @@ struct Shell {
 /// `exit={code}\n--- stdout ---\n…\n--- stderr ---\n…` — the shape
 /// `agents::builtins::run_shell` writes.
 fn parse_shell(text: &str) -> Option<Shell> {
-    let rest = text.strip_prefix("exit=")?;
-    let (code, rest) = rest.split_once('\n')?;
-    let exit = code.trim().parse::<i32>().ok()?;
-    let rest = rest.strip_prefix("--- stdout ---\n")?;
+    let (exit, rest) = shell_head(text)?;
     let (stdout, stderr) = match rest.split_once("--- stderr ---\n") {
         Some((o, e)) => (o.trim_end().to_string(), e.trim_end().to_string()),
         None => (rest.trim_end().to_string(), String::new()),
     };
     Some(Shell { exit, stdout, stderr })
+}
+
+/// The exit code of a shell result, and what follows its stdout marker.
+/// Copies nothing: a collapsed row asks for the code on every frame.
+fn shell_head(text: &str) -> Option<(i32, &str)> {
+    let (code, rest) = text.strip_prefix("exit=")?.split_once('\n')?;
+    Some((code.trim().parse().ok()?, rest.strip_prefix("--- stdout ---\n")?))
 }
 
 /// Prompt row + output, capped at 224 px like dsh's terminal block.

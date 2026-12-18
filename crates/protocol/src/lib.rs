@@ -1172,6 +1172,13 @@ pub struct ScheduledTask {
     pub problem: Option<String>,
 }
 
+impl ScheduledTask {
+    /// Whether this task goes on delivering to `session_id`.
+    pub fn delivers_to(&self, session_id: u64) -> bool {
+        self.status == TaskStatus::Active && self.target.session() == Some(session_id)
+    }
+}
+
 /// The order is the one a list is shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

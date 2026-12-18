@@ -66,18 +66,6 @@ delete. Rename this file to `scheduled-tasks.md.off` (or use Settings ›
 Integrations) to take the tools away; the backend reads it at startup.
 ";
 
-/// Seed `skills/scheduled-tasks.md.off` when neither it nor the enabled doc
-/// exists. Off by default, never overwritten.
-pub fn seed_default(dir: &Path) -> std::io::Result<()> {
-    let on = dir.join(format!("{TASKS_DOC_STEM}.md"));
-    let off = dir.join(format!("{TASKS_DOC_STEM}.md.off"));
-    if !on.exists() && !off.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(&off, TASKS_SEED_MD)?;
-    }
-    Ok(())
-}
-
 const MAX_TITLE: usize = 120;
 /// How many occurrences of a new rule are looked at for the minimum
 /// distance between two. A rule that is slow for this long and fast later
@@ -481,10 +469,7 @@ impl Store {
 
     /// The tasks that go on delivering to `session_id`.
     pub fn bound_to(&self, session_id: u64) -> Vec<ScheduledTask> {
-        self.list()
-            .into_iter()
-            .filter(|t| t.status == TaskStatus::Active && t.target.session() == Some(session_id))
-            .collect()
+        self.list().into_iter().filter(|t| t.delivers_to(session_id)).collect()
     }
 
     /// Take what is due of one task: its latest occurrence, with every
@@ -770,13 +755,6 @@ pub fn control(store: &Store, name: &str, args: &Value, by: &Caller, now: i64) -
     })
 }
 
-fn unreachable(name: &str) -> SkillOutcome {
-    SkillOutcome {
-        ok:      false,
-        summary: format!("`{name}` runs in the session loop, not through a sub-agent"),
-    }
-}
-
 pub struct TaskCreate;
 
 #[async_trait]
@@ -800,7 +778,7 @@ impl Skill for TaskCreate {
         )
     }
     async fn run(&self, _args: Value, _ctx: SkillContext) -> SkillOutcome {
-        unreachable(TASK_CREATE_NAME)
+        crate::schedule::unreachable(TASK_CREATE_NAME)
     }
 }
 
@@ -815,7 +793,7 @@ impl Skill for TaskList {
     }
     fn optional_args(&self) -> Vec<String> { vec!["id".into()] }
     async fn run(&self, _args: Value, _ctx: SkillContext) -> SkillOutcome {
-        unreachable(TASK_LIST_NAME)
+        crate::schedule::unreachable(TASK_LIST_NAME)
     }
 }
 
@@ -834,7 +812,7 @@ impl Skill for TaskEdit {
         ["title", "prompt", "rrule", "target", "rev"].map(String::from).to_vec()
     }
     async fn run(&self, _args: Value, _ctx: SkillContext) -> SkillOutcome {
-        unreachable(TASK_EDIT_NAME)
+        crate::schedule::unreachable(TASK_EDIT_NAME)
     }
 }
 

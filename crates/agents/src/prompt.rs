@@ -38,8 +38,6 @@ pub mod order {
     /// The text protocol's call syntax when it is not the line `memory.md`
     /// teaches (`crate::dialect`). Straight after the brief it overrides.
     pub const DIALECT: i32 = 100;
-    /// Plan-mode policy (Wave 3).
-    pub const PLAN_POLICY: i32 = 500;
     /// Per-skill usage guidance — one section per skill that provides any.
     pub const SKILL_GUIDANCE: i32 = 1000;
     /// The live skill catalogue (text-protocol mode only).

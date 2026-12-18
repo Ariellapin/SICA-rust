@@ -71,13 +71,7 @@ saved still reach the prompt unless `inject = false` in `memory.toml`.
 /// Seed `skills/memory.md` when neither it nor `memory.md.off` exists. On
 /// by default, never overwritten.
 pub fn seed_default(dir: &Path) -> std::io::Result<()> {
-    let on = dir.join(format!("{MEMORY_DOC_STEM}.md"));
-    let off = dir.join(format!("{MEMORY_DOC_STEM}.md.off"));
-    if !on.exists() && !off.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(&on, MEMORY_SEED_MD)?;
-    }
-    Ok(())
+    crate::md_skill::seed_switch(dir, MEMORY_DOC_STEM, MEMORY_SEED_MD, true)
 }
 
 pub fn is_memory_skill(name: &str) -> bool {

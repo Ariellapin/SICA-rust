@@ -365,13 +365,13 @@ const PROVIDERS: [&str; 3] = ["brave", "exa", "tavily"];
 /// What the commands the agent runs may see of the environment (port plan
 /// 7.2). Read per command, so nothing here waits for a restart.
 fn commands(app: &mut App, ui: &mut egui::Ui) {
-    use agents::env_guard::{withheld, ShellConfig};
+    use agents::env_guard::ShellConfig;
     section(ui, "Commands");
     let path = ShellConfig::path();
     let (cfg, problem) = ShellConfig::load();
     let mut change: Option<(&str, String)> = None;
 
-    let hidden = withheld();
+    let hidden = cfg.withheld();
     let detail = match (&problem, hidden.is_empty()) {
         (Some(p), _) => p.clone(),
         (None, false) => format!(

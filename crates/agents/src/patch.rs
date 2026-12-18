@@ -100,18 +100,6 @@ Behaviour:
 - Files keep their line endings, byte-order mark and final newline.
 "#;
 
-/// Seed `skills/apply-patch.md.off` when neither it nor `apply-patch.md`
-/// exists. Off by default, never overwritten.
-pub fn seed_default(dir: &Path) -> std::io::Result<()> {
-    let on = dir.join(format!("{APPLY_PATCH_DOC_STEM}.md"));
-    let off = dir.join(format!("{APPLY_PATCH_DOC_STEM}.md.off"));
-    if !on.exists() && !off.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(&off, APPLY_PATCH_SEED_MD)?;
-    }
-    Ok(())
-}
-
 /// One operation of a patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {

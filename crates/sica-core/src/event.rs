@@ -282,8 +282,8 @@ pub enum EventKind {
     /// Permission-mode switch. Latest wins; drives the pipeline policy and
     /// the runtime-context line. Never surfaced.
     PermissionMode { mode: protocol::PermissionMode },
-    /// Plan-mode switch. Latest wins; drives the plan policy and the
-    /// `PLAN_POLICY` prompt section. Never surfaced.
+    /// Plan-mode switch. Latest wins; drives the plan policy and
+    /// the `PlanPolicy` / `PlanStatus` context rows. Never surfaced.
     PlanMode { active: bool },
     /// Agent-preset selection (guide §5.2). Latest wins; drives the
     /// `PERSONA` prompt section and the session's registry view. `None`
@@ -336,9 +336,6 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         options: String,
     },
-    /// A background job ended. Durable audit only — what the model reads is
-    /// the `ContextInjected { source: JobNotice }` that accompanies it, so
-    /// the notice is part of the derived history and this is not.
     /// A background job started (dsh port plan 3.5). With `JobFinished`
     /// it says which jobs were running when the process stopped: a start
     /// with no finish after it died with the app (`backend::repair`). Ids
@@ -384,6 +381,9 @@ pub enum EventKind {
         task: crate::project::TeamTask,
         by: String,
     },
+    /// A background job ended. Durable audit only — what the model reads is
+    /// the `ContextInjected { source: JobNotice }` that accompanies it, so
+    /// the notice is part of the derived history and this is not.
     JobFinished {
         id: String,
         status: String,

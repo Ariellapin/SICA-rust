@@ -197,9 +197,8 @@ pub struct ChildLog {
     turn_id:    u64,
     pub name:   String,
     /// Its place among the running agents, given up once its turn is
-    /// closed in the log.
+    /// closed in the log. `None` from the moment the turn is being closed.
     seat:       std::sync::Mutex<Option<crate::crew::Seat>>,
-    ended:      std::sync::atomic::AtomicBool,
 }
 
 impl ChildLog {
@@ -222,7 +221,7 @@ impl ChildLog {
     ) -> Arc<Self> {
         seat.assign(&name, session_id);
         let seat = std::sync::Mutex::new(Some(seat));
-        Arc::new(Self { sink, session_id, turn_id, name, seat, ended: false.into() })
+        Arc::new(Self { sink, session_id, turn_id, name, seat })
     }
 
     /// Messages sent to this agent since its last step. `finishing` also
@@ -240,21 +239,18 @@ impl ChildLog {
     }
 
     pub async fn end(&self, reason: &str, hops: u8) {
-        if !self.ended.swap(true, Ordering::Relaxed) {
+        let seat = self.seat.lock().expect("seat mutex").take();
+        if seat.is_some() {
             self.sink.finish(self.session_id, self.turn_id, reason, hops).await;
-            self.seat.lock().expect("seat mutex").take();
         }
     }
 }
 
 impl Drop for ChildLog {
     fn drop(&mut self) {
-        if *self.ended.get_mut() {
-            return;
-        }
+        let Some(seat) = self.seat.get_mut().ok().and_then(Option::take) else { return };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (sink, session, turn) = (self.sink.clone(), self.session_id, self.turn_id);
-            let seat = self.seat.get_mut().ok().and_then(Option::take);
             rt.spawn(async move {
                 sink.finish(session, turn, "interrupted", 0).await;
                 drop(seat);
@@ -1015,8 +1011,6 @@ impl ToolSubAgent {
         }
     }
 
-    /// Spill an oversized successful outcome to disk and replace its summary
-    /// with the digest. Returns the file path when it happened. `read-file`
     /// The raw text of an output about to be replaced by its summary, saved
     /// beside the spilled ones. `None` outside a session, or when the write
     /// fails — the summary then says only that it is one.
@@ -1025,6 +1019,8 @@ impl ToolSubAgent {
         crate::spill::write(&sica_core::paths::spill_dir(), label, skill_name, id, raw).ok()
     }
 
+    /// Spill an oversized successful outcome to disk and replace its summary
+    /// with the digest. Returns the file path when it happened. `read-file`
     /// is exempt so the model's follow-up read of a spill file cannot spill
     /// again. A write failure keeps the raw summary — spilling is an
     /// optimisation, never a reason to fail a call that succeeded.

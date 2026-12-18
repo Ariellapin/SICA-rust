@@ -60,8 +60,8 @@ pub const CHILD_EXCLUDED: &[&str] = &[
 ];
 
 /// User-editable plan-mode policy, seeded once into `skills/` (never
-/// overwritten) and composed into the system prompt as the `PLAN_POLICY`
-/// section while plan mode is active. Kept out of the skill scan by name —
+/// overwritten) and put into the history as a `PlanPolicy` context row when
+/// plan mode is first entered. Kept out of the skill scan by name —
 /// it is configuration, not a callable skill.
 pub const PLAN_MODE_DOC: &str = "plan-mode.md";
 
@@ -239,7 +239,7 @@ pub fn todo_reminder(items: &[protocol::TodoItem]) -> String {
     format!("{TODO_REMINDER_GUIDANCE}\n\nCurrent todo list:\n{}", render_todo_lines(items))
 }
 
-fn unreachable(name: &str) -> SkillOutcome {
+pub(crate) fn unreachable(name: &str) -> SkillOutcome {
     SkillOutcome {
         ok: false,
         summary: format!(

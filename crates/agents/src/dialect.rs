@@ -246,13 +246,7 @@ impl Skill for SetDialect {
         false
     }
     async fn run(&self, _args: Value, _ctx: SkillContext) -> SkillOutcome {
-        SkillOutcome {
-            ok: false,
-            summary: format!(
-                "`{SET_DIALECT_NAME}` is handled by the harness loop, not by a skill body — \
-                 this call should never have been dispatched"
-            ),
-        }
+        crate::control::unreachable(SET_DIALECT_NAME)
     }
 }
 

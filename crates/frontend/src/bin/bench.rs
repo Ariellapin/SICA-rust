@@ -24,20 +24,16 @@
 //! one, so each budget has both; the baseline for a change is the same
 //! gate run on the code without it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use futures::{SinkExt, StreamExt};
-use interprocess::local_socket::{
-    tokio::{prelude::*, Stream as IpcStream},
-    GenericNamespaced, ToNsName,
-};
+use futures::StreamExt;
 use protocol::{Event, Frame, Payload, Request};
 use sica_core::event::{ContextSource, EventKind, SessionEvent, SurfaceOp, TurnSource};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+mod support;
 
 /// Events in the fold gate's log (dsh's gate uses 40,000).
 const FOLD_EVENTS: usize = 40_000;
@@ -57,22 +53,11 @@ fn budget(pair: (Duration, Duration)) -> Duration {
     if cfg!(debug_assertions) { pair.0 } else { pair.1 }
 }
 
-fn repo_root() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().unwrap().parent().unwrap().to_path_buf()
-}
-
-fn backend_exe() -> PathBuf {
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    repo_root().join("target").join(profile).join(format!("backend{ext}"))
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let only: Vec<String> = std::env::args().skip(1).collect();
     let wants = |g: &str| only.is_empty() || only.iter().any(|o| o == g);
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let profile = support::PROFILE;
     println!("bench: {profile} build, median of {RUNS}");
 
     let mut failed = Vec::new();
@@ -82,8 +67,7 @@ async fn main() -> Result<()> {
         }
     }
     if wants("first-request") {
-        let exe = backend_exe();
-        anyhow::ensure!(exe.exists(), "backend not built: {}", exe.display());
+        let exe = support::backend_exe(profile)?;
         let mut times = Vec::with_capacity(RUNS);
         for run in 0..RUNS {
             times.push(first_request_once(&exe, run).await?);
@@ -172,9 +156,7 @@ fn synthetic_log(id: u64, turns: usize) -> String {
     let mut seq = 0u64;
     let mut push = |kind: EventKind| -> u64 {
         seq += 1;
-        let ev = SessionEvent { seq, ts: 1_797_000_000_000 + seq as i64, kind };
-        out.push_str(&serde_json::to_string(&ev).expect("serialises"));
-        out.push('\n');
+        support::push_event(&mut out, seq, kind);
         seq
     };
     let _ = push(EventKind::SessionCreated {
@@ -273,60 +255,23 @@ async fn first_request_once(exe: &Path, run: usize) -> Result<Duration> {
     std::fs::write(script.join("session.jsonl"), answers)?;
 
     let pipe_name = format!(r"\\.\pipe\sica-rust-bench-{}-{run}", std::process::id());
-    let mut child = Command::new(exe)
-        .arg("--ipc")
-        .arg(&pipe_name)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
+    let mut child = support::backend(exe, &pipe_name, &scratch, &work)
         .arg("--replay")
         .arg(&script)
         // Big enough that the history is sent whole: the gate measures
         // the path every turn takes, not a compaction.
         .arg("--replay-window")
         .arg("4000000")
-        .env(sica_core::paths::WORKSPACE_ROOT_ENV, &scratch)
-        .env(sica_core::paths::WORKING_DIR_ENV, &work)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
         .spawn()?;
+    let (mut reader, mut writer) = support::connect(&pipe_name).await?;
 
-    let raw = pipe_name.strip_prefix(r"\\.\pipe\").unwrap();
-    let mut stream: Option<IpcStream> = None;
-    for _ in 0..200 {
-        let ns = raw.to_ns_name::<GenericNamespaced>()?;
-        match IpcStream::connect(ns).await {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-    let Some(stream) = stream else { bail!("first-request: could not connect to the backend") };
-    let (r, w) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(r, LengthDelimitedCodec::new());
-    let mut writer = FramedWrite::new(w, LengthDelimitedCodec::new());
-    writer
-        .send(
-            Frame { id: 0, payload: Payload::ClientHello { protocol_version: protocol::PROTOCOL_VERSION } }
-                .encode()?
-                .into(),
-        )
-        .await?;
-
+    let message = Request::SendUserMessage {
+        session_id: SESSION,
+        text: "one more question".into(),
+        images: Vec::new(),
+    };
     let started = Instant::now();
-    writer
-        .send(
-            Frame::request(1, Request::SendUserMessage {
-                session_id: SESSION,
-                text: "one more question".into(),
-                images: Vec::new(),
-            })
-            .encode()?
-            .into(),
-        )
-        .await?;
+    support::send(&mut writer, 1, message).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let took = loop {
         let next = tokio::time::timeout_at(deadline, reader.next()).await;
@@ -349,7 +294,7 @@ async fn first_request_once(exe: &Path, run: usize) -> Result<Duration> {
         }
     };
 
-    let _ = writer.send(Frame::request(2, Request::Shutdown).encode()?.into()).await;
+    let _ = support::send(&mut writer, 2, Request::Shutdown).await;
     let _ = writer.get_mut().shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = std::fs::remove_dir_all(&scratch);

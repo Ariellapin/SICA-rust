@@ -477,7 +477,7 @@ fn agents_action(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let label = format!("{} agent{} running", running.len(), if running.len() == 1 { "" } else { "s" });
-    let resp = live_count(app, ui, &label);
+    let resp = live_count(app, ui, &label, true);
     if resp.clicked() {
         app.menu_open.agents = !app.menu_open.agents;
     }
@@ -501,8 +501,9 @@ fn agents_action(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// A header count of work running now: a live dot, the words, a chevron.
-fn live_count(app: &App, ui: &mut egui::Ui, label: &str) -> egui::Response {
+/// A header count of background work: a dot while any of it is `live`, the
+/// words, a chevron.
+fn live_count(app: &App, ui: &mut egui::Ui, label: &str, live: bool) -> egui::Response {
     let t = app.theme;
     let font = kit::font(13.0, Weight::Medium);
     let galley =
@@ -516,13 +517,15 @@ fn live_count(app: &App, ui: &mut egui::Ui, label: &str) -> egui::Response {
             kit::cola(t.alias.hover),
         );
     }
-    kit::paint_state_dot(
-        ui.painter(),
-        Rect::from_center_size(egui::pos2(rect.min.x + 14.0, rect.center().y), Vec2::splat(8.0)),
-        kit::DotState::Ongoing,
-        &t,
-        ui.input(|i| i.time) as f32,
-    );
+    if live {
+        kit::paint_state_dot(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(rect.min.x + 14.0, rect.center().y), Vec2::splat(8.0)),
+            kit::DotState::Ongoing,
+            &t,
+            ui.input(|i| i.time) as f32,
+        );
+    }
     ui.painter().galley(
         egui::pos2(rect.min.x + 24.0, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -541,52 +544,13 @@ fn jobs_action(app: &mut App, ui: &mut egui::Ui) {
     if app.jobs.is_empty() {
         return;
     }
-    let t = app.theme;
     let live = app.jobs.iter().filter(|j| j.running).count();
     let label = if live > 0 {
         format!("{live} background job{}", if live == 1 { "" } else { "s" })
     } else {
         format!("{} job{}", app.jobs.len(), if app.jobs.len() == 1 { "" } else { "s" })
     };
-    let font = kit::font(13.0, Weight::Medium);
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), egui::Color32::WHITE));
-    let (rect, resp) =
-        ui.allocate_exact_size(galley.size() + Vec2::new(44.0, 12.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            egui::Rounding::same(sica_core::theme::tokens::RADIUS_PILL),
-            kit::cola(t.alias.hover),
-        );
-    }
-    if live > 0 {
-        kit::paint_state_dot(
-            ui.painter(),
-            Rect::from_center_size(
-                egui::pos2(rect.min.x + 14.0, rect.center().y),
-                Vec2::splat(8.0),
-            ),
-            kit::DotState::Ongoing,
-            &t,
-            ui.input(|i| i.time) as f32,
-        );
-    }
-    ui.painter().text(
-        egui::pos2(rect.min.x + 24.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        &label,
-        font,
-        kit::col(t.alias.label[1]),
-    );
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(
-            egui::pos2(rect.max.x - 12.0, rect.center().y),
-            Vec2::splat(12.0),
-        ),
-        Icon::ChevronDown,
-        kit::col(t.alias.label[2]),
-    );
+    let resp = live_count(app, ui, &label, live > 0);
     if resp.clicked() {
         app.menu_open.jobs = !app.menu_open.jobs;
     }
@@ -628,7 +592,7 @@ fn jobs_action(app: &mut App, ui: &mut egui::Ui) {
     let picked = kit::menu(
         ui.ctx(),
         egui::Id::new("jobs_menu"),
-        rect,
+        resp.rect,
         kit::MenuSide::Below,
         320.0,
         &items,

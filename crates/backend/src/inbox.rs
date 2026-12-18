@@ -342,7 +342,7 @@ mod tests {
         inbox.push(1, followup("still mine")).await;
         let is = |id: &'static str| {
             move |c: &str, s: &ContextSource| {
-                matches!(s, ContextSource::JobNotice) && c.starts_with(&format!("Background job `{id}` "))
+                matches!(s, ContextSource::JobNotice) && agents::jobs::is_notice_for(c, id)
             }
         };
         assert_eq!(inbox.withdraw_inject(1, is("cli-1")).await, 1, "not cli-12");

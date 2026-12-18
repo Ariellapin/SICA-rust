@@ -242,10 +242,7 @@ impl McpTool {
 
     fn list_on_demand(&mut self, loader: &str) {
         let line = self.description.lines().next().unwrap_or("").trim();
-        self.short = line.chars().take(SHORT_DESCRIPTION).collect();
-        if line.chars().count() > SHORT_DESCRIPTION {
-            self.short.push('…');
-        }
+        self.short = crate::team::truncate_chars(line, SHORT_DESCRIPTION);
         self.loader = Some(loader.to_string());
     }
 }
@@ -323,12 +320,13 @@ impl Skill for McpLoader {
 /// charset replaced. Providers reject names with spaces or punctuation, and
 /// a tool that cannot be named cannot be called.
 pub fn tool_name(server: &str, tool: &str) -> String {
-    let clean = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect()
-    };
-    format!("mcp__{}__{}", clean(server), clean(tool))
+    format!("mcp__{}__{}", clean_name(server), clean_name(tool))
+}
+
+pub(crate) fn clean_name(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect()
 }
 
 /// Split a schema's `properties` into the required names (in the schema's

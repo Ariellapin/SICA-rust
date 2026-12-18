@@ -140,6 +140,15 @@ fn main() -> Result<()> {
     rt.block_on(run(args))
 }
 
+/// Seed the doc that turns an optional tool on (off until the person
+/// renames it), and say whether it is on.
+fn opted_in(skills: &std::path::Path, stem: &str, body: &str) -> bool {
+    if let Err(e) = agents::md_skill::seed_switch(skills, stem, body, false) {
+        warn!(error = %e, dir = %skills.display(), "seed {stem}.md.off failed");
+    }
+    skills.join(format!("{stem}.md")).exists()
+}
+
 async fn run(args: Args) -> Result<()> {
     info!(pipe = %args.ipc, "backend starting");
 
@@ -259,10 +268,7 @@ async fn run(args: Args) -> Result<()> {
     // `apply-patch` (port plan 1.12) is opt-in on `skills/apply-patch.md`
     // until `model-eval` shows the local model writes the format reliably
     // (decision D4); off, it costs no catalogue tokens.
-    if let Err(e) = agents::patch::seed_default(&skills_path) {
-        warn!(error = %e, dir = %skills_path.display(), "seed apply-patch.md.off failed");
-    }
-    if skills_path.join(format!("{}.md", agents::patch::APPLY_PATCH_DOC_STEM)).exists() {
+    if opted_in(&skills_path, agents::patch::APPLY_PATCH_DOC_STEM, agents::patch::APPLY_PATCH_SEED_MD) {
         skill_registry.register(Arc::new(agents::ApplyPatch::new(cwd.clone())));
     }
     // The web tools (guide §13.3). `web-search` registers whether or
@@ -298,12 +304,7 @@ async fn run(args: Args) -> Result<()> {
     // more catalogue entries cost every request ~250 tokens whether or not
     // a session ever sets a reminder. Delivery of reminders already in a
     // log does not depend on the doc: the timer runs regardless.
-    if let Err(e) = agents::schedule::seed_default(&skills_path) {
-        warn!(error = %e, dir = %skills_path.display(), "seed schedule.md.off failed");
-    }
-    let schedule_doc = skills_path.join(format!("{}.md", agents::schedule::SCHEDULE_DOC_STEM));
-    let schedule_on = schedule_doc.exists();
-    if schedule_on {
+    if opted_in(&skills_path, agents::schedule::SCHEDULE_DOC_STEM, agents::schedule::SCHEDULE_SEED_MD) {
         skill_registry.register(Arc::new(agents::ScheduleCreate));
         skill_registry.register(Arc::new(agents::ScheduleList));
         skill_registry.register(Arc::new(agents::ScheduleDelete));
@@ -311,20 +312,14 @@ async fn run(args: Args) -> Result<()> {
     // Scheduled tasks (port plan Wave 5), on the reminders' terms: opt-in on
     // `skills/scheduled-tasks.md`, and tasks that exist are delivered and
     // shown in Settings either way.
-    if let Err(e) = agents::tasks::seed_default(&skills_path) {
-        warn!(error = %e, dir = %skills_path.display(), "seed scheduled-tasks.md.off failed");
-    }
-    if skills_path.join(format!("{}.md", agents::tasks::TASKS_DOC_STEM)).exists() {
+    if opted_in(&skills_path, agents::tasks::TASKS_DOC_STEM, agents::tasks::TASKS_SEED_MD) {
         skill_registry.register(Arc::new(agents::tasks::TaskCreate));
         skill_registry.register(Arc::new(agents::tasks::TaskList));
         skill_registry.register(Arc::new(agents::tasks::TaskEdit));
     }
     // The shared task board (port plan 4.4), opt-in on
     // `skills/team-tasks.md`. A delegated agent has these too.
-    if let Err(e) = agents::board::seed_default(&skills_path) {
-        warn!(error = %e, dir = %skills_path.display(), "seed team-tasks.md.off failed");
-    }
-    if skills_path.join(format!("{}.md", agents::board::BOARD_DOC_STEM)).exists() {
+    if opted_in(&skills_path, agents::board::BOARD_DOC_STEM, agents::board::BOARD_SEED_MD) {
         for tool in agents::board::BoardTool::ALL {
             skill_registry.register(Arc::new(tool));
         }

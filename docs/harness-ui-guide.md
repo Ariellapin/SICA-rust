@@ -508,7 +508,8 @@ chips and an italic-serif body with a blue rule.
 **Port (S):** `kit::disclosure_row(Icon::Think, "Think", summary, open)` +
 plain-text body in the secondary tier. Sweep = a translucent gradient rect
 painted over the row while `!finished`, `x = (t / 2.6).fract() * (w + 300) - 300`.
-Keep `reasoning_collapsed` semantics (auto-collapse on `TurnFinished`).
+`Turn::reasoning_open` is the person's click; until then the row collapses
+on `TurnFinished`.
 
 ### 3.4 Tool calls — **done** (UI-2)
 

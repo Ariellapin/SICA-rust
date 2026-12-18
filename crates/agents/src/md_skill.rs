@@ -198,6 +198,19 @@ pub fn load_dir(dir: &Path) -> LoadReport {
     report
 }
 
+/// Seed the doc whose presence as `<stem>.md` turns an optional tool on:
+/// as `<stem>.md`, or as `<stem>.md.off` when the tool is off by default.
+/// Never when either is there, so the person's choice and edits stay.
+pub fn seed_switch(dir: &Path, stem: &str, body: &str, on: bool) -> std::io::Result<()> {
+    let live = dir.join(format!("{stem}.md"));
+    let off = dir.join(format!("{stem}.md.off"));
+    if live.exists() || off.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(if on { live } else { off }, body)
+}
+
 /// Register every skill produced by `load_dir`, **only** for names that
 /// aren't already in the registry. The built-in `seed_defaults` writes
 /// markdown contracts like `skills/run-cli.md` so the LLM can read them,

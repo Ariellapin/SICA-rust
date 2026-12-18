@@ -128,7 +128,7 @@ fn draw_turn(
             turn.assistant.clone(),
             turn.reasoning.clone(),
             turn.finished,
-            turn.reasoning_open.unwrap_or(!turn.reasoning_collapsed || mode.bodies_open()),
+            turn.reasoning_open.unwrap_or(!turn.finished || mode.bodies_open()),
             turn.finish_reason.clone(),
             turn.queued,
             turn.error.clone(),
@@ -359,9 +359,10 @@ fn inherited_divider(ui: &mut egui::Ui, t: &Theme) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         let w = ui.available_width();
-        let label = kit::txt("Inherited history above", 12.0, Weight::Regular, kit::col(t.alias.label[2]));
+        const TEXT: &str = "Inherited history above";
+        let label = kit::txt(TEXT, 12.0, Weight::Regular, kit::col(t.alias.label[2]));
         let galley = ui.fonts(|f| {
-            f.layout_no_wrap("Inherited history above".into(), kit::font(12.0, Weight::Regular), egui::Color32::WHITE)
+            f.layout_no_wrap(TEXT.into(), kit::font(12.0, Weight::Regular), egui::Color32::WHITE)
         });
         let side = ((w - galley.size().x - 24.0) / 2.0).max(8.0);
         let (l, _) = ui.allocate_exact_size(Vec2::new(side, 12.0), egui::Sense::hover());

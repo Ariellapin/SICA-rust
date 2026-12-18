@@ -367,10 +367,15 @@ pub async fn run_conversation(
 ) -> Option<Report> {
     let view = run_registry(registry, spec.schema.as_ref());
     let reg = view.as_ref().or(registry);
-    let mut hops: u8 = 0;
-    let mut tool_ok: u32 = 0;
-    let mut tool_err: u32 = 0;
-    let mut calls: Vec<CallRecord> = Vec::new();
+    // The counters as they stand; whatever settles the run fills in the rest.
+    let mut report = Report {
+        text: String::new(),
+        structured: None,
+        tool_ok: 0,
+        tool_err: 0,
+        hops: 0,
+        calls: Vec::new(),
+    };
     let mut nudged = false;
     let mut reminded = false;
     // A message from another agent is new work and brings a new budget.
@@ -378,7 +383,7 @@ pub async fn run_conversation(
 
     loop {
         if read_messages(sub, transcript, false).await {
-            limit = hops.saturating_add(spec.max_hops);
+            limit = report.hops.saturating_add(spec.max_hops);
         }
         let reply = llm_call(client, cancel, transcript.clone()).await?;
         record_reply(sub, &reply).await;
@@ -391,7 +396,7 @@ pub async fn run_conversation(
             // still the finding (see [`bare_structured`]).
             if let Some((raw, value)) = bare_structured(&reply, spec.schema.as_ref()) {
                 info!(label = %spec.label, "runner: structured result accepted from a bare reply");
-                return Some(Report { text: raw, structured: Some(value), tool_ok, tool_err, hops, calls });
+                return Some(Report { text: raw, structured: Some(value), ..report });
             }
             // A reply that *looks* like a tool call but does not parse is a
             // miscall, not an answer: nudge once, then accept it.
@@ -399,7 +404,7 @@ pub async fn run_conversation(
                 parse_tool_call::rejected_attempt(&reply, |n| r.by_name.contains_key(n))
             });
             if let Some(reason) = rejected {
-                let retrying = !nudged && hops < limit;
+                let retrying = !nudged && report.hops < limit;
                 warn!(
                     label = %spec.label,
                     reason = %reason,
@@ -426,7 +431,7 @@ pub async fn run_conversation(
                 }
             }
             // Prose where structured output was demanded is not a result.
-            if spec.schema.is_some() && !reminded && hops < limit {
+            if spec.schema.is_some() && !reminded && report.hops < limit {
                 reminded = true;
                 sub.events.emit(protocol::Event::LogLine {
                     level:   "WARN".into(),
@@ -440,10 +445,10 @@ pub async fn run_conversation(
                 continue;
             }
             if read_messages(sub, transcript, true).await {
-                limit = hops.saturating_add(spec.max_hops);
+                limit = report.hops.saturating_add(spec.max_hops);
                 continue;
             }
-            return Some(Report { text: reply, structured: None, tool_ok, tool_err, hops, calls });
+            return Some(Report { text: reply, ..report });
         };
         // A call that parsed renews the correction round: the budget is one
         // per run of miscalls, not one per conversation.
@@ -451,25 +456,14 @@ pub async fn run_conversation(
 
         // The reporting tool settles the run instead of dispatching.
         if call.skill == STRUCTURED_OUTPUT_NAME {
-            let raw = structured_argument(&call, spec.schema.as_ref());
-            let parsed = parse_structured(&raw, spec.schema.as_ref()).map(|v| (raw.clone(), v)).or_else(|problem| {
-                reg.and_then(|r| later_structured(&reply, r, spec.schema.as_ref())).ok_or(problem)
-            });
-            match parsed {
+            match called_structured(&call, &reply, reg, spec.schema.as_ref()) {
                 Ok((raw, value)) => {
                     info!(label = %spec.label, "runner: structured result accepted");
-                    return Some(Report {
-                        text: raw,
-                        structured: Some(value),
-                        tool_ok,
-                        tool_err,
-                        hops,
-                        calls,
-                    });
+                    return Some(Report { text: raw, structured: Some(value), ..report });
                 }
-                Err(problem) if hops < limit => {
-                    hops += 1;
-                    tool_err += 1;
+                Err((problem, _)) if report.hops < limit => {
+                    report.hops += 1;
+                    report.tool_err += 1;
                     warn!(label = %spec.label, %problem, "runner: structured result rejected");
                     let note = format!(
                         "Tool result for `{STRUCTURED_OUTPUT_NAME}` (error):\n{problem}\n\n\
@@ -479,21 +473,17 @@ pub async fn run_conversation(
                     push_note(sub, transcript, note).await;
                     continue;
                 }
-                Err(problem) => {
+                Err((problem, raw)) => {
                     warn!(label = %spec.label, %problem, "runner: structured budget exhausted");
                     return Some(Report {
                         text: format!("invalid structured report: {problem}\n\n{raw}"),
-                        structured: None,
-                        tool_ok,
-                        tool_err,
-                        hops,
-                        calls,
+                        ..report
                     });
                 }
             }
         }
 
-        if hops >= limit {
+        if report.hops >= limit {
             let note = format!(
                 "Tool budget ({}) exhausted — reply with your final {} now, \
                  using what you already have.",
@@ -511,35 +501,23 @@ pub async fn run_conversation(
             // One final chance to settle a structured run properly.
             if spec.schema.is_some() {
                 if let Some((raw, value)) = bare_structured(&last, spec.schema.as_ref()) {
-                    return Some(Report { text: raw, structured: Some(value), tool_ok, tool_err, hops, calls });
+                    return Some(Report { text: raw, structured: Some(value), ..report });
                 }
                 if let Some(c) = reg.and_then(|r| parse_tool_call::extract_for(&last, |n| r.arity(n))) {
                     if c.skill == STRUCTURED_OUTPUT_NAME {
-                        let raw = structured_argument(&c, spec.schema.as_ref());
-                        let parsed = parse_structured(&raw, spec.schema.as_ref())
-                            .ok()
-                            .map(|v| (raw, v))
-                            .or_else(|| reg.and_then(|r| later_structured(&last, r, spec.schema.as_ref())));
-                        if let Some((raw, value)) = parsed {
-                            return Some(Report {
-                                text: raw,
-                                structured: Some(value),
-                                tool_ok,
-                                tool_err,
-                                hops,
-                                calls,
-                            });
+                        if let Ok((raw, value)) = called_structured(&c, &last, reg, spec.schema.as_ref()) {
+                            return Some(Report { text: raw, structured: Some(value), ..report });
                         }
                     }
                 }
             }
             if read_messages(sub, transcript, true).await {
-                limit = hops.saturating_add(spec.max_hops);
+                limit = report.hops.saturating_add(spec.max_hops);
                 continue;
             }
-            return Some(Report { text: last, structured: None, tool_ok, tool_err, hops, calls });
+            return Some(Report { text: last, ..report });
         }
-        hops += 1;
+        report.hops += 1;
 
         // `reg` is Some here — `call` only exists when it was.
         let r = reg.expect("tool call parsed without a registry");
@@ -568,7 +546,7 @@ pub async fn run_conversation(
                 summary: r.unknown_skill_message(&call.skill),
             },
         };
-        if outcome.ok { tool_ok += 1 } else { tool_err += 1 }
+        if outcome.ok { report.tool_ok += 1 } else { report.tool_err += 1 }
         record(sub, EventKind::ToolResult {
             surface:      SurfaceOp::Append,
             call_seq,
@@ -580,8 +558,8 @@ pub async fn run_conversation(
             pruned:       false,
         })
         .await;
-        let call_id = format!("call-{}", spec.call_seq_start + calls.len() + 1);
-        calls.push(CallRecord {
+        let call_id = format!("call-{}", spec.call_seq_start + report.calls.len() + 1);
+        report.calls.push(CallRecord {
             id:    call_id.clone(),
             skill: call.skill.clone(),
             ok:    outcome.ok,
@@ -599,9 +577,25 @@ pub async fn run_conversation(
             label = %spec.label,
             skill = %call.skill,
             ok = outcome.ok,
-            hop = hops,
+            hop = report.hops,
             "runner: child tool call"
         );
+    }
+}
+
+/// Settle a `structured-output` call: the value it carries, or the one a
+/// later call of the same reply does. `Err` is what is wrong with the first,
+/// and its text.
+fn called_structured(
+    call: &parse_tool_call::ToolCall,
+    reply: &str,
+    reg: Option<&Arc<SkillRegistry>>,
+    schema: Option<&Value>,
+) -> Result<(String, Value), (String, String)> {
+    let raw = structured_argument(call, schema);
+    match parse_structured(&raw, schema) {
+        Ok(value) => Ok((raw, value)),
+        Err(problem) => reg.and_then(|r| later_structured(reply, r, schema)).ok_or((problem, raw)),
     }
 }
 

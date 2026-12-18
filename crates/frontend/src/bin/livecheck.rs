@@ -46,13 +46,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use futures::{SinkExt, StreamExt};
-use interprocess::local_socket::tokio::prelude::*;
-use interprocess::local_socket::{tokio::Stream as IpcStream, GenericNamespaced, ToNsName};
+use futures::StreamExt;
 use protocol::{CompactPolicy, Event, Frame, LlmOptions, LlmState, Payload, Request, Response};
 use sica_core::event::{ContextSource, EventKind, SessionEvent, SurfaceOp, TurnSource};
-use tokio::process::{Child, Command};
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use tokio::process::Child;
+
+mod support;
+use support::{push_event, read_rows};
 
 const SESSION: u64 = 1;
 /// Compactions per session in `compact`.
@@ -83,19 +83,17 @@ const FACTS: &[(&str, &str)] = &[
 
 struct Backend {
     child:  Child,
-    reader: FramedRead<tokio::io::ReadHalf<IpcStream>, LengthDelimitedCodec>,
-    writer: FramedWrite<tokio::io::WriteHalf<IpcStream>, LengthDelimitedCodec>,
+    reader: support::Reader,
+    writer: support::Writer,
     root:   PathBuf,
     next:   u64,
 }
 
-fn backend_exe() -> PathBuf {
-    if let Some(exe) = std::env::var_os("SICA_LIVE_BACKEND") {
-        return exe.into();
+fn backend_exe() -> Result<PathBuf> {
+    match std::env::var_os("SICA_LIVE_BACKEND") {
+        Some(exe) => Ok(exe.into()),
+        None => support::backend_exe(support::PROFILE),
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    manifest.join("../../target").join(profile).join(format!("backend{}", std::env::consts::EXE_SUFFIX))
 }
 
 impl Backend {
@@ -117,41 +115,12 @@ impl Backend {
     }
 
     async fn start_in(base_url: &str, tag: &str, root: PathBuf, options: LlmOptions) -> Result<Self> {
-        let pipe = format!("sica-rust-live-{}-{tag}", std::process::id());
-        let child = Command::new(backend_exe())
-            .arg("--ipc")
-            .arg(format!(r"\\.\pipe\{pipe}"))
-            .arg("--parent-pid")
-            .arg(std::process::id().to_string())
-            .env(sica_core::paths::WORKSPACE_ROOT_ENV, &root)
-            .env(sica_core::paths::WORKING_DIR_ENV, root.join("work"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
+        let pipe = format!(r"\\.\pipe\sica-rust-live-{}-{tag}", std::process::id());
+        let child = support::backend(&backend_exe()?, &pipe, &root, &root.join("work"))
             .spawn()
-            .context("start the backend (build it first)")?;
-        let mut stream = None;
-        for _ in 0..200 {
-            let name = pipe.as_str().to_ns_name::<GenericNamespaced>()?;
-            match IpcStream::connect(name).await {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-        let Some(stream) = stream else { bail!("could not connect to the backend") };
-        let (r, w) = tokio::io::split(stream);
-        let mut be = Self {
-            child,
-            reader: FramedRead::new(r, LengthDelimitedCodec::new()),
-            writer: FramedWrite::new(w, LengthDelimitedCodec::new()),
-            root,
-            next: 1,
-        };
-        let hello = Payload::ClientHello { protocol_version: protocol::PROTOCOL_VERSION };
-        be.writer.send(Frame { id: 0, payload: hello }.encode()?.into()).await?;
+            .context("start the backend")?;
+        let (reader, writer) = support::connect(&pipe).await?;
+        let mut be = Self { child, reader, writer, root, next: 1 };
         be.request(Request::ConnectLlm {
             base_url: base_url.to_string(),
             model: "local".into(),
@@ -171,8 +140,7 @@ impl Backend {
     async fn request(&mut self, request: Request) -> Result<()> {
         let id = self.next;
         self.next += 1;
-        self.writer.send(Frame::request(id, request).encode()?.into()).await?;
-        Ok(())
+        support::send(&mut self.writer, id, request).await
     }
 
     async fn event(&mut self) -> Result<Event> {
@@ -197,9 +165,7 @@ impl Backend {
 
     /// Shut the backend down, leaving its files for the caller to read.
     async fn close(&mut self) {
-        if let Ok(bytes) = Frame::request(self.next, Request::Shutdown).encode() {
-            let _ = self.writer.send(bytes.into()).await;
-        }
+        let _ = support::send(&mut self.writer, self.next, Request::Shutdown).await;
         let _ = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await;
     }
 
@@ -216,9 +182,7 @@ fn seeded_log(turns: usize, nonce: &str) -> String {
     let gap = (turns * 6 / 10 / FACTS.len()).max(1);
     let mut push = |kind: EventKind| {
         seq += 1;
-        let ev = SessionEvent { seq, ts: 1_797_000_000_000 + seq as i64, kind };
-        out.push_str(&serde_json::to_string(&ev).expect("serialises"));
-        out.push('\n');
+        push_event(&mut out, seq, kind);
     };
     push(EventKind::SessionCreated {
         id: SESSION,
@@ -252,9 +216,7 @@ fn continued_log(log: &str, turns: std::ops::Range<usize>, nonce: &str) -> Strin
         .unwrap_or(0);
     let mut push = |kind: EventKind| {
         seq += 1;
-        let ev = SessionEvent { seq, ts: 1_797_000_000_000 + seq as i64, kind };
-        out.push_str(&serde_json::to_string(&ev).expect("serialises"));
-        out.push('\n');
+        push_event(&mut out, seq, kind);
     };
     push_turns(&mut push, turns, nonce, |_| None);
     out
@@ -466,9 +428,7 @@ async fn delegate(base_url: &str) -> Result<()> {
 
     let mut children = 0;
     for entry in std::fs::read_dir(be.root.join("sessions"))?.flatten() {
-        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let rows: Vec<serde_json::Value> =
-            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let rows = read_rows(&entry.path());
         let Some(origin) = rows.iter().find(|r| r["type"] == "delegated_from") else { continue };
         children += 1;
         println!("livecheck: child {} — {origin}", entry.file_name().to_string_lossy());
@@ -498,9 +458,7 @@ async fn delegate(base_url: &str) -> Result<()> {
 fn agent_logs(root: &std::path::Path) -> Result<Vec<Vec<serde_json::Value>>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root.join("sessions"))?.flatten() {
-        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let rows: Vec<serde_json::Value> =
-            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let rows = read_rows(&entry.path());
         if let Some(at) = rows.iter().position(|r| r["type"] == "delegated_from") {
             out.push(rows[at..].to_vec());
         }

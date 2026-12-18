@@ -457,10 +457,11 @@ fn start_background(
         Ok(id) => SkillOutcome {
             ok:      true,
             summary: format!(
-                "started job `{id}` in the background: {command}\n\
+                "{}{id}` in the background: {command}\n\
                  It is still running. Read what it prints with \
                  `{} '{id}' > what it printed`, list jobs with `{}`, stop it \
                  with `{} '{id}'`. You will be told when it finishes.",
+                crate::jobs::STARTED_JOB,
                 crate::jobs::JOB_OUTPUT_NAME,
                 crate::jobs::JOB_LIST_NAME,
                 crate::jobs::JOB_KILL_NAME,
@@ -485,7 +486,7 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
     }
 }
 
-//// Where a foreground command that outlives its wait goes instead of being
+/// Where a foreground command that outlives its wait goes instead of being
 /// killed: the session's job registry (dsh's `promoteOnTimeout`).
 struct Promote<'a> {
     jobs:       &'a Arc<crate::jobs::JobRegistry>,
@@ -591,9 +592,10 @@ async fn run_shell(
                     return SkillOutcome {
                         ok:      true,
                         summary: format!(
-                            "exit=running\n{printed}\n[still running after {}s; moved to \
-                             background job `{id}`]\n--- hint ---\n{}",
+                            "exit=running\n{printed}\n[still running after {}s; {}{id}`]\n\
+                             --- hint ---\n{}",
                             limit.as_secs(),
+                            crate::jobs::MOVED_JOB,
                             shell::promoted_message(&id),
                         ),
                     };

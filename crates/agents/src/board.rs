@@ -31,6 +31,12 @@ pub const TASK_LIST_NAME: &str = "task-list";
 pub const TASK_GET_NAME: &str = "task-get";
 pub const TASK_UPDATE_NAME: &str = "task-update";
 
+/// The board's own tools are bookkeeping: using them is not work done on a
+/// task.
+pub fn is_board_tool(name: &str) -> bool {
+    [TASK_CREATE_NAME, TASK_LIST_NAME, TASK_GET_NAME, TASK_UPDATE_NAME].contains(&name)
+}
+
 /// `skills/team-tasks.md` turns the four tools on.
 pub const BOARD_DOC_STEM: &str = "team-tasks";
 
@@ -63,17 +69,6 @@ Changing a task starts nobody; `send-message` does that.
 Rename this file to `team-tasks.md.off` (or use Settings › Integrations) to
 turn the tools off; the backend reads it at startup.
 ";
-
-/// Seed `skills/team-tasks.md.off` when neither it nor the live doc exists.
-pub fn seed_default(dir: &std::path::Path) -> std::io::Result<()> {
-    let on = dir.join(format!("{BOARD_DOC_STEM}.md"));
-    let off = dir.join(format!("{BOARD_DOC_STEM}.md.off"));
-    if on.exists() || off.exists() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(off, BOARD_SEED_MD)
-}
 
 /// Live tasks on one board. Enough for any plan two agents can carry, and a
 /// bound on what `task-list` prints.

@@ -153,9 +153,9 @@ fn propose_fix_for_tool(
             Some("run-pwsh".into()),
         ),
         "run-cli" if looks_like_timeout(lower) => (
-            "The command exceeded the 30 s timeout. Split it into smaller \
-             steps, run it in the background outside the sub-agent, or \
-             raise `CLI_TIMEOUT` in `agents::builtins`."
+            "The command exceeded its time limit. Split it into smaller \
+             steps, run it with `background=true`, or raise the limit in \
+             Settings › Skills › Harness (`command_seconds`)."
                 .into(),
             None,
         ),
@@ -275,7 +275,7 @@ mod tests {
         );
         let a = analyze(&trig);
         assert!(a.suggested_skill.is_none());
-        assert!(a.proposed_fix.contains("30 s"));
+        assert!(a.proposed_fix.contains("command_seconds"));
     }
 
     #[test]

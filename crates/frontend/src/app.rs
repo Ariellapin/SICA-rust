@@ -1146,11 +1146,8 @@ pub struct Turn {
     pub finished:           bool,
     pub finish_reason:      Option<String>,
     pub tool_chips:         Vec<ToolChip>,
-    /// `true` once the reasoning bubble should render as a single-line chip
-    /// (brain icon + `>`). Flipped to `true` when `TurnFinished` arrives, and
-    /// historical turns from `SessionLoaded` start collapsed.
-    pub reasoning_collapsed: bool,
-    /// What the person made of that row: `Some(open)` once they clicked it.
+    /// Whether the person opened or closed the reasoning row. `None` until
+    /// they click it: open while the turn runs, one line once it is over.
     pub reasoning_open:     Option<bool>,
     /// Images attached to the user message that opened this turn (empty for
     /// assistant-only or tool-only turns). Each `Attachment` lazily uploads
@@ -1226,7 +1223,6 @@ impl Turn {
             finished: false,
             finish_reason: None,
             tool_chips: Vec::new(),
-            reasoning_collapsed: false,
             reasoning_open: None,
             images: Vec::new(),
             notice: None,
@@ -1245,7 +1241,6 @@ impl Turn {
     pub fn marker(session_id: u64, notice: Notice) -> Self {
         Self {
             finished: true,
-            reasoning_collapsed: true,
             notice: Some(notice),
             ..Self::new(session_id, 0)
         }
@@ -2332,7 +2327,7 @@ impl App {
     /// replacement. That request goes first: the backend runs requests in
     /// order, so its list is never empty, which would make the `SessionList`
     /// handler ask for a second one.
-    pub fn remove_sessions(&mut self, ids: &[u64], request: fn(u64) -> Request) {
+    pub fn remove_sessions(&mut self, ids: &[u64], request: impl Fn(u64) -> Request) {
         self.chat.pending_delete = None;
         self.chat.row_menu = None;
         if self.chat.sessions.iter().all(|s| ids.contains(&s.id) || s.child_of.is_some()) {
@@ -2721,7 +2716,6 @@ impl App {
                 if let Some(t) = self.active_turn_mut() {
                     t.finished = true;
                     t.finish_reason = Some(finish_reason);
-                    t.reasoning_collapsed = true;
                 }
                 self.chat.interrupt_requested = false;
                 self.chat.scroll_to_bottom = true;
@@ -3322,7 +3316,6 @@ fn rebuild_turns(session: &SessionDump) -> Vec<Turn> {
                 current = Some(Turn {
                     user: m.content.clone(),
                     finished: true,
-                    reasoning_collapsed: true,
                     images: m.images.iter().map(Attachment::from_user_image).collect(),
                     // A dump from a backend older than the field carries 0,
                     // which is not a seq — such a turn simply offers no edit.
@@ -3333,7 +3326,6 @@ fn rebuild_turns(session: &SessionDump) -> Vec<Turn> {
             "assistant" => {
                 let slot = current.get_or_insert_with(|| Turn {
                     finished: true,
-                    reasoning_collapsed: true,
                     ..Turn::new(session.id, turns.len() as u64 + 1)
                 });
                 slot.assistant = m.content.clone();

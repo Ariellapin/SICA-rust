@@ -13,25 +13,19 @@
 //! tell it. Each wake spends one of the request's auto-continues. A job the
 //! person stopped wakes nobody.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use agents::jobs::{JobNotifier, JobRegistry, JobSummary};
-use agents::EventSink;
+use agents::jobs::{JobNotifier, JobSummary};
 use protocol::{Event, JobDump};
 use sica_core::event::{ContextSource, EventKind};
 
 use crate::chat::{append_event, ChatHub};
-use crate::inbox::{Inbound, Inbox};
+use crate::inbox::Inbound;
 
 pub struct JobsBridge {
     hub:      ChatHub,
-    inbox:    Arc<Inbox>,
-    events:   Arc<dyn EventSink>,
-    jobs:     Arc<JobRegistry>,
-    /// Orders a notice's delivery against its withdrawal, and holds the
-    /// withdrawals that arrived before their notice did.
-    order:    Arc<tokio::sync::Mutex<HashSet<(u64, String)>>>,
+    /// Orders a notice's delivery against its withdrawal.
+    order:    Arc<tokio::sync::Mutex<()>>,
     /// The durable `JobStarted` / `JobFinished` rows, appended by one task
     /// in the order the registry reported them: a job that ends at once
     /// must not log its finish before its start.
@@ -42,9 +36,6 @@ impl JobsBridge {
     pub fn new(hub: &ChatHub) -> Self {
         Self {
             hub:      hub.clone(),
-            inbox:    hub.inbox.clone(),
-            events:   hub.event_sink.clone(),
-            jobs:     hub.jobs.clone(),
             order:    Arc::default(),
             audit:    {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, EventKind)>();
@@ -60,7 +51,8 @@ impl JobsBridge {
     }
 
     fn dump(&self, session_id: u64) -> Vec<JobDump> {
-        self.jobs
+        self.hub
+            .jobs
             .list(session_id)
             .into_iter()
             .map(|j| JobDump {
@@ -87,25 +79,23 @@ impl JobNotifier for JobsBridge {
         let wake = job.status != agents::jobs::JobStatus::Stopped;
         let hub = self.hub.clone();
         let id = job.id.clone();
-        let inbox = self.inbox.clone();
-        let events = self.events.clone();
         let order = self.order.clone();
         let _ = self.audit.send((session_id, audit));
         // The notifier is called from the job's watcher task and must not
         // block it; the inbox push is async.
         tokio::spawn(async move {
             if let Some(content) = notice {
-                // Under the same lock as `withdraw`, so a withdrawal that
-                // got here first is seen and one that comes later finds
-                // the notice to take back.
-                let mut withdrawn = order.lock().await;
-                if !withdrawn.remove(&(session_id, id.clone())) {
-                    inbox
+                // Under the same lock as `withdraw`: an end the model has
+                // read already is seen here, and a read that comes later
+                // finds the notice to take back.
+                let _order = order.lock().await;
+                if !hub.jobs.collected(session_id, &id) {
+                    hub.inbox
                         .push(session_id, Inbound::Inject { content, source: ContextSource::JobNotice, wake })
                         .await;
                 }
             }
-            events.emit(Event::LogLine {
+            hub.event_sink.emit(Event::LogLine {
                 level:   "INFO".into(),
                 message: format!("job {id} {label}"),
             });
@@ -122,33 +112,23 @@ impl JobNotifier for JobsBridge {
     }
 
     fn changed(&self, session_id: u64) {
-        self.events.emit(Event::JobsChanged {
+        self.hub.event_sink.emit(Event::JobsChanged {
             session_id,
             jobs: self.dump(session_id),
         });
     }
 
     fn withdraw(&self, session_id: u64, job_id: &str) {
-        let inbox = self.inbox.clone();
+        let inbox = self.hub.inbox.clone();
         let order = self.order.clone();
-        let prefix = notice_prefix(job_id);
-        let key = (session_id, job_id.to_string());
+        let id = job_id.to_string();
         tokio::spawn(async move {
-            let mut withdrawn = order.lock().await;
-            let taken = inbox
+            let _order = order.lock().await;
+            inbox
                 .withdraw_inject(session_id, |content, source| {
-                    matches!(source, ContextSource::JobNotice) && content.starts_with(&prefix)
+                    matches!(source, ContextSource::JobNotice) && agents::jobs::is_notice_for(content, &id)
                 })
                 .await;
-            // Not in the inbox yet: the notice is still on its way.
-            if taken == 0 {
-                withdrawn.insert(key);
-            }
         });
     }
-}
-
-/// How every completion notice for `job_id` begins.
-fn notice_prefix(job_id: &str) -> String {
-    format!("Background job `{job_id}` ")
 }

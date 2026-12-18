@@ -719,12 +719,13 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
     // Delegated agents nest under the session that started them (port plan
     // 4.1): shown while that session or one of them is open, while one is
     // running, and when a search finds one.
-    let mut nested: std::collections::HashMap<u64, Vec<(u64, String, i64, String)>> =
+    let mut nested: std::collections::HashMap<u64, Vec<(u64, String, i64)>> =
         std::collections::HashMap::new();
+    let open_parent = app.child_of(app.chat.session_id).map(|c| c.session_id);
     for s in &app.chat.sessions {
         let Some(c) = &s.child_of else { continue };
         let family_open = app.chat.session_id == c.session_id
-            || app.child_of(app.chat.session_id).is_some_and(|a| a.session_id == c.session_id);
+            || open_parent == Some(c.session_id);
         let shown = if query.is_empty() {
             family_open || app.chat.running_sessions.contains(&s.id)
         } else {
@@ -735,7 +736,6 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 s.id,
                 s.title.clone(),
                 s.updated_at.max(s.created_at),
-                String::new(),
             ));
         }
     }
@@ -840,7 +840,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 }
                 // Not `listed`: a selection acts on whole sessions, and an
                 // agent's goes with its parent.
-                for (kid, title, updated, _) in nested.get(id).into_iter().flatten() {
+                for (kid, title, updated) in nested.get(id).into_iter().flatten() {
                     let dot = row_dot(app, *kid);
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
@@ -1207,11 +1207,8 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
         }
         Some(RowAction::Archive(id)) => {
             let title = app.chat.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
-            if has_live_work(app, id) {
-                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: true });
-            } else {
-                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: false });
-            }
+            let stop = has_live_work(app, id);
+            app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop });
             app.chat.undo_archive = Some((id, title, std::time::Instant::now()));
         }
         Some(RowAction::Toggle(id)) => {

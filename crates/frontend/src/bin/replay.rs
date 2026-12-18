@@ -33,16 +33,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use futures::{SinkExt, StreamExt};
-use interprocess::local_socket::{
-    tokio::{prelude::*, Stream as IpcStream},
-    GenericNamespaced, ToNsName,
-};
 use protocol::{Event, Frame, Payload, Request, Response};
 use sica_core::event::{EventKind, SessionEvent};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+mod support;
+use support::{copy_tree, read_frame, repo_root, send};
 
 /// How long one scenario's turns may take before the driver gives up. A
 /// replayed turn does no I/O worth waiting for; anything near this is a
@@ -57,16 +53,6 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 /// signal is quiet: no frames, with the retry backoff accounted for
 /// explicitly below.
 const SETTLE: Duration = Duration::from_millis(1_200);
-
-fn repo_root() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().unwrap().parent().unwrap().to_path_buf()
-}
-
-fn backend_exe() -> PathBuf {
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    repo_root().join("target").join("debug").join(format!("backend{ext}"))
-}
 
 /// Per-scenario knobs. Everything has a default; a scenario that needs none
 /// of them ships no file.
@@ -116,8 +102,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let exe = backend_exe();
-    anyhow::ensure!(exe.exists(), "backend not built: {}", exe.display());
+    let exe = support::backend_exe("debug")?;
     let root = repo_root().join("snapshots");
     anyhow::ensure!(root.is_dir(), "no snapshots directory at {}", root.display());
 
@@ -178,11 +163,7 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
     }
 
     let pipe_name = format!(r"\\.\pipe\sica-rust-replay-{}-{name}", std::process::id());
-    let mut child = Command::new(exe)
-        .arg("--ipc")
-        .arg(&pipe_name)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
+    let mut child = support::backend(exe, &pipe_name, &scratch, &work)
         .arg("--replay")
         .arg(dir)
         .arg("--replay-window")
@@ -194,44 +175,12 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
         // Invariants on: a scenario that diverges from the log is exactly
         // what §14.3 watches for, and a run is the cheapest place to watch.
         .arg("--invariants")
-        .env(sica_core::paths::WORKSPACE_ROOT_ENV, &scratch)
-        .env(sica_core::paths::WORKING_DIR_ENV, &work)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         .spawn()?;
 
-    let raw = pipe_name.strip_prefix(r"\\.\pipe\").unwrap();
-    let mut stream: Option<IpcStream> = None;
-    for _ in 0..80 {
-        let ns = raw.to_ns_name::<GenericNamespaced>()?;
-        match IpcStream::connect(ns).await {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-    let Some(stream) = stream else {
-        bail!("{name}: could not connect to the backend");
-    };
-    let (r, w) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(r, LengthDelimitedCodec::new());
-    let mut writer = FramedWrite::new(w, LengthDelimitedCodec::new());
-
-    writer
-        .send(
-            Frame {
-                id: 0,
-                payload: Payload::ClientHello {
-                    protocol_version: protocol::PROTOCOL_VERSION,
-                },
-            }
-            .encode()?
-            .into(),
-        )
-        .await?;
+    let (mut reader, mut writer) =
+        support::connect(&pipe_name).await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
 
     let mut errors: Vec<String> = Vec::new();
     // Assigned by the `SessionCreated` answer below; the loop cannot fall
@@ -240,9 +189,7 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
     let mut next_id = 1u64;
 
     // New session.
-    writer
-        .send(Frame::request(next_id, Request::NewSession { workspace_id: None }).encode()?.into())
-        .await?;
+    send(&mut writer, next_id, Request::NewSession { workspace_id: None }).await?;
     let id = next_id;
     next_id += 1;
     loop {
@@ -258,17 +205,9 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
 
     // Replay the recorded prompts, one turn at a time.
     for text in &prompts {
-        writer
-            .send(
-                Frame::request(next_id, Request::SendUserMessage {
-                    session_id,
-                    text: text.clone(),
-                    images: Vec::new(),
-                })
-                .encode()?
-                .into(),
-            )
-            .await?;
+        let message =
+            Request::SendUserMessage { session_id, text: text.clone(), images: Vec::new() };
+        send(&mut writer, next_id, message).await?;
         next_id += 1;
         let hard = tokio::time::Instant::now() + TURN_TIMEOUT;
         let mut quiet = tokio::time::Instant::now() + SETTLE;
@@ -303,9 +242,7 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
         }
     }
 
-    writer
-        .send(Frame::request(next_id, Request::Shutdown).encode()?.into())
-        .await?;
+    send(&mut writer, next_id, Request::Shutdown).await?;
     let _ = writer.get_mut().shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 
@@ -377,17 +314,6 @@ fn collect_errors(frame: &Frame, out: &mut Vec<String>) {
     }
 }
 
-async fn read_frame<R>(reader: &mut FramedRead<R, LengthDelimitedCodec>) -> Result<Frame>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let bytes = reader
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("backend closed the pipe"))??;
-    Ok(Frame::decode(&bytes)?)
-}
-
 /// The user messages of a recording, in order — the prompts to replay.
 /// Only `UserMessage`; injected context is something the harness produces
 /// for itself, and feeding it back as a prompt would double it.
@@ -409,20 +335,6 @@ fn user_messages(jsonl: &str) -> Vec<String> {
 /// the recording's `token_usage` line fails on every other run.
 fn scratch_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("sica-replay-{:010}-{name}", std::process::id()))
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)?.flatten() {
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        if src.is_dir() {
-            copy_tree(&src, &dst)?;
-        } else {
-            std::fs::copy(&src, &dst)?;
-        }
-    }
-    Ok(())
 }
 
 /// Compare `expected` against `actual` file by file. Extra files in
