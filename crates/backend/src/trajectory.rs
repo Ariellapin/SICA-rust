@@ -418,6 +418,14 @@ fn describe(kind: &EventKind) -> Described {
                 None => format!("working directory → {}", cwd.display()),
             },
         ),
+        EventKind::DelegatedFrom { parent, name, .. } => {
+            row(EventTag::System, format!("agent `{name}`, started by session {parent}"))
+        }
+        EventKind::TeamTask { task, by } => row(
+            EventTag::System,
+            format!("task {} {} · {} · by {by}", task.id, task.status.label(), task.subject),
+        )
+        .payload(task.description.clone()),
         EventKind::Forked { from, through_seq } => {
             row(EventTag::System, format!("forked from session {from} · inherited through seq {through_seq}"))
         }
@@ -450,13 +458,14 @@ fn describe(kind: &EventKind) -> Described {
             };
             row(EventTag::Command, text).payload(prompt.clone().unwrap_or_default())
         }
-        EventKind::MessageFeedback { seq_ref, rating, note } => {
+        EventKind::MessageFeedback { seq_ref, rating, category, note } => {
             let word = match rating {
                 1 => "thumbs up",
                 -1 => "thumbs down",
                 _ => "rating cleared",
             };
-            row(EventTag::Other, format!("message {seq_ref} · {word}"))
+            let about = category.as_ref().map(|c| format!(" · {c}")).unwrap_or_default();
+            row(EventTag::Other, format!("message {seq_ref} · {word}{about}"))
                 .payload(note.clone().unwrap_or_default())
         }
         EventKind::TicketOpened { ticket_id, origin, module, .. } => {

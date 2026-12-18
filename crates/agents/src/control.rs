@@ -36,6 +36,8 @@ pub const CHILD_EXCLUDED: &[&str] = &[
     crate::team::AGENT_TEAM_NAME,
     crate::delegate::SUBAGENT_NAME,
     crate::delegate::SUBAGENT_FORK_NAME,
+    crate::delegate::SEND_MESSAGE_NAME,
+    crate::delegate::LIST_AGENTS_NAME,
     crate::ralph::RALPH_NAME,
     crate::workflow::WORKFLOW_NAME,
     ASK_USER_NAME,
@@ -103,6 +105,7 @@ pub fn is_control_skill(name: &str) -> bool {
         || name == EXIT_PLAN_MODE_NAME
         || crate::goal::is_goal_skill(name)
         || is_schedule_skill(name)
+        || crate::tasks::is_task_skill(name)
         || crate::remember::is_memory_skill(name)
 }
 

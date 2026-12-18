@@ -104,6 +104,21 @@ impl SkillRegistry {
         out
     }
 
+    /// The same catalogue, word for word, with `names` answering `refusal`
+    /// instead of running. For a forked child (port plan 4.3): it shares its
+    /// parent's prompt so the server can reuse it, which means a tool it may
+    /// not use is still listed.
+    pub fn refusing(&self, names: &[&str], refusal: &str) -> Self {
+        let mut out = self.clone();
+        for name in names {
+            if let Some(inner) = self.by_name.get(*name) {
+                let refused = Refused { inner: inner.clone(), refusal: refusal.to_string() };
+                out.by_name.insert(inner.name().to_string(), Arc::new(refused));
+            }
+        }
+        out
+    }
+
     /// The complement of [`excluding`](Self::excluding): this registry
     /// narrowed to `names`. Used by agent presets (`crate::preset`), whose
     /// frontmatter `skills:` list is an allow-list rather than a deny-list.
@@ -331,6 +346,38 @@ fn bind_named(positional: &[String], optional: &[String], named: &[(String, Stri
 /// and the `tools` entry carry the first 500 characters and an ellipsis,
 /// so one verbose file cannot crowd the prompt.
 pub const DESCRIPTION_CAP: usize = 500;
+
+/// A listed skill whose call is refused. See [`SkillRegistry::refusing`].
+struct Refused {
+    inner:   Arc<dyn Skill>,
+    refusal: String,
+}
+
+#[async_trait::async_trait]
+impl Skill for Refused {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn positional_args(&self) -> Vec<String> {
+        self.inner.positional_args()
+    }
+    fn optional_args(&self) -> Vec<String> {
+        self.inner.optional_args()
+    }
+    async fn run(
+        &self,
+        _args: Value,
+        _ctx: crate::skill::SkillContext,
+    ) -> crate::skill::SkillOutcome {
+        crate::skill::SkillOutcome {
+            ok:      false,
+            summary: format!("`{}`: {}", self.inner.name(), self.refusal),
+        }
+    }
+}
 
 /// A skill's description as the model sees it: capped at
 /// [`DESCRIPTION_CAP`] characters.

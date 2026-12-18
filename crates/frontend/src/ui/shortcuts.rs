@@ -30,6 +30,8 @@ pub const TABLE: &[Shortcut] = &[
     Shortcut { keys: "Ctrl+A, Ctrl+C", action: "Select and copy the transcript", scope: "Transcript, nothing focused" },
     Shortcut { keys: "Ctrl+click / Shift+click", action: "Select sessions; a range with Shift", scope: "Sidebar" },
     Shortcut { keys: "Esc", action: "Clear the session selection, close a menu or dialog", scope: "Anywhere" },
+    Shortcut { keys: "Ctrl+Plus / Ctrl+Minus / Ctrl+0", action: "Larger, smaller or default conversation text", scope: "Anywhere" },
+    Shortcut { keys: "Right-click", action: "The menu of a session, a workspace, or a file the agent touched", scope: "Sidebar, transcript" },
     Shortcut { keys: "Ctrl+/", action: "This reference", scope: "Anywhere" },
 ];
 
@@ -52,6 +54,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         app.shortcuts_open = !app.shortcuts_open;
         app.shortcuts_query.clear();
     }
+    app.text_size_keys(ctx);
     if !app.shortcuts_open {
         return;
     }
@@ -96,7 +99,7 @@ mod tests {
     fn search_reads_keys_actions_and_scopes() {
         assert_eq!(matching("").len(), TABLE.len());
         assert!(matching("esc esc").iter().any(|s| s.action.starts_with("Stop")));
-        assert!(matching("SIDEBAR").iter().all(|s| s.scope == "Sidebar" || s.action.contains("sidebar")));
+        assert!(matching("SIDEBAR").iter().all(|s| s.scope.contains("Sidebar") || s.action.contains("sidebar")));
         assert!(matching("no such binding").is_empty());
     }
 }

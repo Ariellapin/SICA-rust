@@ -472,6 +472,11 @@ pub enum Request {
     /// what is durable so far.
     SessionStats { session_id: u64 },
 
+    /// The end of a background job's output, for its open row in the
+    /// transcript. Unlike the model's `job-output` it reads without
+    /// consuming: the model still gets everything.
+    JobTail { session_id: u64, id: String },
+
     /// Point the backend's *default* working directory — the folder an
     /// Ungrouped session is created in — at `path` without a restart
     /// (harness §3.9, UI §7.2). `None` resets it to the app's own root.
@@ -482,7 +487,15 @@ pub enum Request {
     /// Rate one assistant message (harness §3.7): `rating` is `1`, `-1` or
     /// `0` to clear. Log-only — the model never sees it — and useful as a
     /// label for `model-eval` later.
-    RateMessage { session_id: u64, seq: u64, rating: i8, note: Option<String> },
+    /// `category` (one of [`FEEDBACK_CATEGORIES`]) or `note` on a poor
+    /// rating also files a ticket.
+    RateMessage {
+        session_id: u64,
+        seq:        u64,
+        rating:     i8,
+        category:   Option<String>,
+        note:       Option<String>,
+    },
 
     // Frontend telemetry — feeds the idealist's classifier.
     ReportFrontendError { module: String, message: String, traceback: Option<String> },
@@ -525,6 +538,12 @@ pub enum Request {
     /// reports through `SessionMemoryUpdate` — or `Error` saying why
     /// nothing will run.
     RefreshSessionMemory { session_id: u64 },
+    /// Ask for the scheduled tasks (v34, port plan Wave 5). Answers `Ok`;
+    /// the list comes as `ScheduledTasksChanged`, like every later change.
+    ListScheduledTasks,
+    /// Pause, resume, run or delete a task. `rev` is the revision the person
+    /// was looking at: a task that changed since is refused.
+    ScheduledTaskAction { id: u64, rev: u64, action: TaskAction },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +591,15 @@ pub enum Response {
         /// One row per turn, oldest first.
         outline:     Vec<TurnRowDump>,
         through_seq: u64,
+    },
+    /// Answer to `JobTail`. `status` is `gone` for a job this backend does
+    /// not know, which is every job of an earlier run of the app.
+    JobTail {
+        session_id: u64,
+        id:         String,
+        status:     String,
+        running:    bool,
+        text:       String,
     },
     /// Every improvement ticket, newest `last_seen` first.
     Tickets { tickets: Vec<TicketSummary> },
@@ -917,6 +945,19 @@ pub struct SessionMeta {
     /// list is non-empty, not that a live runtime will deliver it.
     #[serde(default)]
     pub scheduled: bool,
+    /// Set on a delegated agent's session (v34, port plan 4.1): the
+    /// sidebar nests it under its parent.
+    #[serde(default)]
+    pub child_of: Option<ChildOf>,
+}
+
+/// Which session delegated another, from which call, and under what name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildOf {
+    pub session_id: u64,
+    pub name:       String,
+    /// Seq of the parent's `ToolCall`.
+    pub call_seq:   u64,
 }
 
 /// One orchestrated run as the transcript draws it (UI guide §6.11):
@@ -1036,6 +1077,81 @@ pub struct ScheduleDump {
     pub every_seconds: Option<u64>,
 }
 
+/// A task that sends its prompt on a schedule (v34, port plan Wave 5). The
+/// store on disk holds the same type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: u64,
+    /// Goes up with every edit; an edit names the one it read.
+    pub rev: u64,
+    pub title: String,
+    pub prompt: String,
+    /// `DTSTART…` and `RRULE:…`, a line each.
+    pub rrule: String,
+    pub target: TaskTarget,
+    /// Where a session this task opens works.
+    pub cwd: std::path::PathBuf,
+    pub status: TaskStatus,
+    /// The next occurrence, unix seconds UTC. In the past: it is waiting
+    /// for its session, for the model, or for the app to be open.
+    pub next_at: Option<i64>,
+    /// "Run now" was asked for and has not happened yet.
+    #[serde(default)]
+    pub run_now: bool,
+    #[serde(default)]
+    pub last: Option<TaskDelivery>,
+    /// Why the app paused it.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// The order is the one a list is shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Active,
+    Paused,
+    /// Its rule has no further occurrence.
+    Ended,
+}
+
+/// Which session gets a task's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTarget {
+    ThisSession { session_id: u64 },
+    /// One new session, opened at the first delivery and used again.
+    NewOnce { session_id: Option<u64> },
+    /// A new session for every delivery.
+    New,
+}
+
+impl TaskTarget {
+    /// The session every further delivery goes to, when there is one.
+    pub fn session(&self) -> Option<u64> {
+        match self {
+            TaskTarget::ThisSession { session_id } => Some(*session_id),
+            TaskTarget::NewOnce { session_id } => *session_id,
+            TaskTarget::New => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDelivery {
+    pub occurrence_at: i64,
+    pub delivered_at: i64,
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskAction {
+    Pause,
+    Resume,
+    RunNow,
+    Delete,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDump {
     /// Seq of the log event that produced this entry — the durable handle a
@@ -1150,6 +1266,11 @@ pub enum Event {
         turn_id: u64,
         finish_reason: String,
     },
+
+    /// A delegated agent's session started or ended (v34, port plan 4.1).
+    /// Not `TurnStarted` / `TurnFinished`: those drive the request the
+    /// person is waiting on, and a child runs inside its parent's.
+    ChildSessionChanged { session_id: u64, parent: u64, running: bool, ok: bool },
 
     /// Emitted after the auto-title agent renames a session. Lets the FE
     /// sidebar update without polling `ListSessions`.
@@ -1421,6 +1542,8 @@ pub enum Event {
         session_id: u64,
         rows: Vec<ScheduleDump>,
     },
+    /// Every scheduled task, after any of them changed (v34).
+    ScheduledTasksChanged { tasks: Vec<ScheduledTask> },
     /// A session's memory changed (v32) — the keeper updated it, the model
     /// remembered something for this session, or a person edited it — or
     /// was pushed on session load. `None` means it has none.
@@ -1718,3 +1841,14 @@ mod tests {
         matches!(back.payload, Payload::Event(Event::LlmStateChanged { .. }));
     }
 }
+
+/// What a poor rating can be about (dsh port plan 7.4): id and label.
+pub const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
+    ("task-result", "Wrong or incomplete result"),
+    ("instruction-following", "Ignored instructions"),
+    ("product-interaction", "Confusing to use"),
+    ("service-stability", "Errors or hangs"),
+    ("resource-cost", "Too slow or costly"),
+    ("security-privacy-permission", "Safety or privacy"),
+    ("other", "Something else"),
+];

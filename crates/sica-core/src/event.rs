@@ -366,6 +366,24 @@ pub enum EventKind {
         from: u64,
         through_seq: u64,
     },
+    /// This session is a delegated agent's own conversation (dsh port plan
+    /// 4.1): `subagent` in session `parent` started it, from the `ToolCall`
+    /// at `call_seq`. `name` is what the model calls it, unique among the
+    /// parent's children. Bookkeeping; never surfaced. A row of its own
+    /// rather than a field on `Forked`: copied history and delegation are
+    /// different facts, and a `subagent-fork` child has both.
+    DelegatedFrom {
+        parent: u64,
+        name: String,
+        call_seq: u64,
+    },
+    /// One task of the session's shared board as it is after a change (dsh
+    /// port plan 4.4), made by agent `by`. The newest row of an id is the
+    /// task (`project::team_tasks`). Never surfaced: the tool result said it.
+    TeamTask {
+        task: crate::project::TeamTask,
+        by: String,
+    },
     JobFinished {
         id: String,
         status: String,
@@ -428,6 +446,9 @@ pub enum EventKind {
     MessageFeedback {
         seq_ref: u64,
         rating: i8,
+        /// One of `protocol::FEEDBACK_CATEGORIES`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -497,6 +518,14 @@ pub enum TurnSource {
     /// a follow-up. The prompt is the user's own words from earlier, but
     /// the moment was the clock's, so it carries no human authority.
     Schedule,
+    /// Another agent's message opened it: the turn of a delegated child
+    /// (dsh port plan 4.1). Machine authority.
+    Agent,
+    /// Work the model had left running ended after its turn did — a
+    /// background job or an agent — and the session was woken to read the
+    /// notice (dsh port plan D1). Opens with no message: the notice is the
+    /// turn's input. Machine authority.
+    Wake,
 }
 
 impl TurnSource {
@@ -507,6 +536,8 @@ impl TurnSource {
             TurnSource::Followup => "followup",
             TurnSource::AutoContinue => "auto-continue",
             TurnSource::Schedule => "reminder",
+            TurnSource::Agent => "agent message",
+            TurnSource::Wake => "background work ended",
         }
     }
 
@@ -564,6 +595,10 @@ pub enum ContextSource {
     /// What a restart cost the session (`backend::repair`): the cut-off
     /// turn, the jobs that died with the process. Said once.
     RestartNotice,
+    /// A message from another agent in the same tree — for a delegated
+    /// child, the task it was started with. Not a user message: no person
+    /// wrote it, and the child must not read it as one.
+    AgentMessage { from: String },
 }
 
 impl ContextSource {
@@ -585,6 +620,7 @@ impl ContextSource {
             ContextSource::PlanStatus => "plan-mode status".into(),
             ContextSource::TodoReminder => "todo reminder".into(),
             ContextSource::RestartNotice => "restart notice".into(),
+            ContextSource::AgentMessage { from } => format!("message from {from}"),
         }
     }
 }

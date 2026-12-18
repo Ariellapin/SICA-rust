@@ -164,6 +164,9 @@ pub async fn handle(
             Response::Ok
         }
         Request::SendUserMessage { session_id, text, images } => {
+            if let Some(message) = chat.read_only_reason(session_id).await {
+                return Response::Error { message };
+            }
             chat.send_user_message(session_id, text, images).await;
             Response::Ok
         }
@@ -243,8 +246,8 @@ pub async fn handle(
             }));
             Response::Ok
         }
-        Request::RateMessage { session_id, seq, rating, note } => {
-            match chat.rate_message(session_id, seq, rating, note).await {
+        Request::RateMessage { session_id, seq, rating, category, note } => {
+            match chat.rate_message(session_id, seq, rating, category, note).await {
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
             }
@@ -269,6 +272,25 @@ pub async fn handle(
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
             }
+        }
+        Request::ListScheduledTasks => {
+            chat.publish_tasks();
+            Response::Ok
+        }
+        Request::ScheduledTaskAction { id, rev, action } => {
+            match chat.task_action(id, rev, action).await {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::JobTail { session_id, id } => {
+            // What an open row shows; the whole output stays with the job.
+            const TAIL_BYTES: usize = 16 * 1024;
+            let (text, status, running) = match chat.jobs.tail(session_id, &id, TAIL_BYTES) {
+                Some((text, status)) => (text, status.label(), status.is_running()),
+                None => (String::new(), "gone".into(), false),
+            };
+            Response::JobTail { session_id, id, status, running, text }
         }
         Request::SessionStats { session_id } => {
             match chat.session_stats(session_id).await {

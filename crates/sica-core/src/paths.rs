@@ -46,6 +46,12 @@ pub fn workspaces_file() -> PathBuf {
     workspace_root().join("sica-settings").join("workspaces.json")
 }
 
+/// The scheduled tasks (`agents::tasks`), one document written atomically on
+/// every change.
+pub fn scheduled_tasks_file() -> PathBuf {
+    settings_dir().join("scheduled-tasks.json")
+}
+
 /// Directory holding one TOML file per LLM provider panel. Folder is
 /// `.gitignore`d because individual files may contain API keys.
 pub fn llm_providers_dir() -> PathBuf {

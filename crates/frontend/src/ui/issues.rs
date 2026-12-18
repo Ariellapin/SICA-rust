@@ -143,6 +143,11 @@ pub fn headline(t: &TicketSummary) -> String {
         "frontend" if m == "frontend::supervisor::respawn" => "The backend would not restart".into(),
         "frontend" if m == "frontend::supervisor::be_exit" => "The backend stopped unexpectedly".into(),
         "frontend" => "The app window hit an error".into(),
+        "feedback" => {
+            let id = tail("feedback::");
+            let label = protocol::FEEDBACK_CATEGORIES.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
+            format!("You rated a reply poor: {}", label.unwrap_or("Something else").to_lowercase())
+        }
         "config" => format!("A configuration file could not be loaded ({m})"),
         _ if !t.title.trim().is_empty() => kit::one_line(&t.title, 90),
         _ => m.to_string(),

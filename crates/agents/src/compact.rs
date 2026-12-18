@@ -46,7 +46,8 @@ pub const MIN_TAIL: usize = 2;
 
 /// A stored tool result longer than this (bytes of the raw summary) is
 /// pruned to a head/tail window before compaction pays for a summariser
-/// call. Mirrors dsh's `thresholdChars 8192`.
+/// call. Mirrors dsh's `thresholdChars 8192`. The default of
+/// `limits::prune_kib`, which cannot be set below the head and tail kept.
 pub const PRUNE_THRESHOLD: usize = 8192;
 /// Bytes kept at the front of a pruned tool result.
 pub const PRUNE_HEAD: usize = 4096;
@@ -57,7 +58,7 @@ pub const PRUNE_TAIL: usize = 1024;
 /// already under [`PRUNE_THRESHOLD`]. A pruned result is always shorter
 /// than the threshold, so pruning is idempotent. No model call.
 pub fn prune_summary(summary: &str) -> Option<String> {
-    if summary.len() <= PRUNE_THRESHOLD {
+    if summary.len() <= crate::limits::get().prune() {
         return None;
     }
     let window = head_tail(summary, PRUNE_HEAD, PRUNE_TAIL);
@@ -78,7 +79,7 @@ pub fn prune_summary(summary: &str) -> Option<String> {
 /// `sessions/93` re-sent a 50 K-token half-written file and had 14 K
 /// tokens left to answer in, and was cut off again.
 pub fn truncated_reply(content: &str) -> Option<String> {
-    if content.len() <= PRUNE_THRESHOLD {
+    if content.len() <= crate::limits::get().prune() {
         return None;
     }
     let window = head_tail(content, PRUNE_HEAD, PRUNE_TAIL);

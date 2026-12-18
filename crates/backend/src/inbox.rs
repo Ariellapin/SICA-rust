@@ -35,8 +35,10 @@ pub enum Inbound {
     /// user is redirecting the agent rather than waiting for it.
     Steer { text: String },
     /// Non-user context for the next hop. Model-visible, never attributed
-    /// to the user: a finished background job, a goal round.
-    Inject { content: String, source: ContextSource },
+    /// to the user: a finished background job, a goal round. With `wake`
+    /// it is reason enough to start a turn when none is running: work the
+    /// model started and then ended its turn on (dsh port plan D1).
+    Inject { content: String, source: ContextSource, wake: bool },
 }
 
 impl Inbound {
@@ -170,8 +172,15 @@ impl Inbox {
         let mut g = self.queues.lock().await;
         let Some(q) = g.get_mut(&session_id) else { return 0 };
         let before = q.len();
-        q.retain(|e| !matches!(&e.item, Inbound::Inject { content, source } if matches(content, source)));
+        q.retain(|e| !matches!(&e.item, Inbound::Inject { content, source, .. } if matches(content, source)));
         before - q.len()
+    }
+
+    /// Whether something waits that may start a turn of its own.
+    pub async fn has_wake(&self, session_id: u64) -> bool {
+        let g = self.queues.lock().await;
+        g.get(&session_id)
+            .is_some_and(|q| q.iter().any(|e| matches!(e.item, Inbound::Inject { wake: true, .. })))
     }
 
     /// The followups waiting for this session, in run order.
@@ -306,6 +315,7 @@ mod tests {
             Inbound::Inject {
                 content: "job cli-1 finished".into(),
                 source: ContextSource::ToolNotice,
+                wake: false,
             },
         )
         .await;
@@ -325,6 +335,7 @@ mod tests {
         let notice = |id: &str| Inbound::Inject {
             content: format!("Background job `{id}` (cli) exited 0. Command: x"),
             source:  ContextSource::JobNotice,
+                wake: false,
         };
         inbox.push(1, notice("cli-1")).await;
         inbox.push(1, notice("cli-12")).await;
@@ -359,7 +370,8 @@ mod tests {
         assert_eq!(
             Inbound::Inject {
                 content: "x".into(),
-                source: ContextSource::ToolNotice
+                source: ContextSource::ToolNotice,
+                wake: false,
             }
             .accepted(),
             "injected"

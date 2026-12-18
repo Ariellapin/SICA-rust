@@ -6,12 +6,12 @@
 //! `JobFinished` audit line, a `ContextInjected { source: JobNotice }` in
 //! the session's inbox, and a pushed `JobsChanged` for the frontend.
 //!
-//! Delivery is deliberately pull-free but *not* autonomous. A running turn
-//! picks the notice up at its next hop; an idle session picks it up at the
-//! start of its next turn. Nothing here wakes an idle agent to start a turn
-//! of its own — that is the goal driver's job (§12.3), where autonomous
-//! continuation is the whole point and is bounded by a round cap. A build
-//! finishing is not, by itself, a reason to spend a turn.
+//! Delivery is pull-free. A running turn picks the notice up at its next
+//! hop. An idle session is woken to read it ([`ChatHub::wake_if_idle`], dsh
+//! port plan D1): the model started that job and ended its turn while it
+//! ran, and the alternative is a model that polls because nothing would
+//! tell it. Each wake spends one of the request's auto-continues. A job the
+//! person stopped wakes nobody.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use crate::chat::{append_event, ChatHub};
 use crate::inbox::{Inbound, Inbox};
 
 pub struct JobsBridge {
+    hub:      ChatHub,
     inbox:    Arc<Inbox>,
     events:   Arc<dyn EventSink>,
     jobs:     Arc<JobRegistry>,
@@ -40,6 +41,7 @@ pub struct JobsBridge {
 impl JobsBridge {
     pub fn new(hub: &ChatHub) -> Self {
         Self {
+            hub:      hub.clone(),
             inbox:    hub.inbox.clone(),
             events:   hub.event_sink.clone(),
             jobs:     hub.jobs.clone(),
@@ -82,6 +84,8 @@ impl JobNotifier for JobsBridge {
             exit_code: job.status.exit_code(),
         };
         let label = job.status.label();
+        let wake = job.status != agents::jobs::JobStatus::Stopped;
+        let hub = self.hub.clone();
         let id = job.id.clone();
         let inbox = self.inbox.clone();
         let events = self.events.clone();
@@ -97,7 +101,7 @@ impl JobNotifier for JobsBridge {
                 let mut withdrawn = order.lock().await;
                 if !withdrawn.remove(&(session_id, id.clone())) {
                     inbox
-                        .push(session_id, Inbound::Inject { content, source: ContextSource::JobNotice })
+                        .push(session_id, Inbound::Inject { content, source: ContextSource::JobNotice, wake })
                         .await;
                 }
             }
@@ -105,6 +109,7 @@ impl JobNotifier for JobsBridge {
                 level:   "INFO".into(),
                 message: format!("job {id} {label}"),
             });
+            hub.wake_if_idle(session_id).await;
         });
     }
 

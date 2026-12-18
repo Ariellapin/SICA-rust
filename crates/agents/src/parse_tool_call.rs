@@ -146,7 +146,10 @@ pub fn extract_known(text: &str, is_known: impl Fn(&str) -> bool) -> Option<Tool
 ///   not — or on the reply's last line, is dispatched without its
 ///   ` > <expectation>` (`sessions/94` ended its turn on two
 ///   `read-file 'wk.txt'` calls).
+/// - **Copied angle brackets.** See [`without_placeholder_brackets`].
 pub fn extract_for(text: &str, arity: impl Fn(&str) -> Option<usize>) -> Option<ToolCall> {
+    let plain = without_placeholder_brackets(text, |n| arity(n).is_some());
+    let text = plain.as_ref();
     if let Some(tc) = extract_xml_params(text) {
         return Some(tc);
     }
@@ -184,6 +187,45 @@ pub fn extract_for(text: &str, arity: impl Fn(&str) -> Option<usize>) -> Option<
         return Some(tc);
     }
     bare_call(text, &functions, &arity)
+}
+
+/// Undo the angle brackets a model copies from the contract's own
+/// placeholder, `<skill-name> '<arg1>'`: `<glob '*.txt'>`,
+/// `<glob '*.txt' > what is there>` and `<glob> '*.txt' > what is there`,
+/// with or without a closing `</glob>`, are all `glob '*.txt'…`. Qwen4-35B
+/// wrote every call of every delegated child this way (2026-12-18, `live
+/// delegate`); nothing read it and nothing flagged it, so a child's opening
+/// call was taken for its final report. Only a line that opens with `<`, a **registered**
+/// name and then a quoted argument is touched.
+fn without_placeholder_brackets(
+    text: &str,
+    is_known: impl Fn(&str) -> bool,
+) -> std::borrow::Cow<'_, str> {
+    let fix = |line: &str| -> Option<String> {
+        let inner = line.trim().strip_prefix('<')?;
+        let (name, rest) = inner.split_at(inner.find(|c: char| c == '>' || c.is_whitespace())?);
+        if !is_known(name) {
+            return None;
+        }
+        let quoted = |s: &str| s.trim_start().starts_with(['\'', '"']);
+        match rest.strip_prefix('>') {
+            Some(args) if quoted(args) => {
+                // `<grep> 'x' > y</grep>`: the pair, closed.
+                let args = args.trim();
+                let args = args.strip_suffix(&format!("</{name}>")).unwrap_or(args);
+                Some(format!("{name} {}", args.trim_end()))
+            }
+            Some(_) => None,
+            None if quoted(rest) => {
+                Some(format!("{name} {}", rest.trim().strip_suffix('>')?.trim_end()))
+            }
+            None => None,
+        }
+    };
+    if !text.lines().any(|l| fix(l).is_some()) {
+        return text.into();
+    }
+    text.split('\n').map(|l| fix(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n").into()
 }
 
 /// A closed `<function=name>` … `</function>` block whose body is the
@@ -746,6 +788,8 @@ pub fn looks_like_attempt(text: &str) -> bool {
 /// quote or a `>`, so prose like "read-file is the skill you want" is not
 /// mistaken for a botched call.
 pub fn rejected_attempt(text: &str, is_known: impl Fn(&str) -> bool) -> Option<String> {
+    let plain = without_placeholder_brackets(text, &is_known);
+    let text = plain.as_ref();
     let wrapped = has_xml_wrapper(text);
     let text = unwrap_xml_call(text);
     let text = text.as_ref();
@@ -2118,6 +2162,30 @@ mod tests {
         let s = "I would write <function=read-file and stop there.";
         assert!(!has_xml_wrapper(s));
         assert!(extract_for(s, arity).is_none());
+    }
+
+    /// The brackets of the contract's `<skill-name>` placeholder, copied.
+    #[test]
+    fn copied_placeholder_brackets_are_not_part_of_the_call() {
+        let two = |n: &str| (n == "glob").then_some(2).or((n == "read-file").then_some(1));
+        for text in [
+            "<glob '**/*.txt'>",
+            "Looking first.\n\n<glob '**/*.txt'>",
+            "<glob '**/*.txt' > which text files there are>",
+            "<glob> '**/*.txt' > which text files there are",
+        ] {
+            let call = extract_for(text, two).unwrap_or_else(|| panic!("not read: {text}"));
+            assert_eq!((call.skill.as_str(), call.raw_args.as_slice()), ("glob", &["**/*.txt".to_string()][..]), "{text}");
+        }
+        let call = extract_for("<glob '*.rs' > the sources>", two).unwrap();
+        assert_eq!(call.expectation, "the sources");
+        let call = extract_for("<glob> '*.rs' > the sources</glob>", two).unwrap();
+        assert_eq!((call.raw_args[0].as_str(), call.expectation.as_str()), ("*.rs", "the sources"));
+        // Not a registered name, or no quoted argument: left alone.
+        for text in ["<b 'x'>", "<glob>", "<glob pattern>", "a <glob '*.rs'> in a sentence"] {
+            assert!(extract_for(text, two).is_none(), "{text}");
+            assert!(rejected_attempt(text, |n| two(n).is_some()).is_none(), "{text}");
+        }
     }
 
     #[test]

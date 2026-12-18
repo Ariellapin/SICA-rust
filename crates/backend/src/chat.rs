@@ -37,7 +37,10 @@ use crate::verdict;
 /// ping-ponging skill calls forever when it cannot decide a final answer.
 /// Generous because the documented workflow spends hops on `read-file`ing
 /// `skills/*.md` contracts before the real calls.
-const MAX_TOOL_HOPS: u8 = 12;
+/// `limits::tool_hops`, 12 unless the person changed it.
+fn max_tool_hops() -> u8 {
+    agents::limits::get().tool_hops.min(u8::MAX as u32) as u8
+}
 
 /// Replies per turn that may carry nothing but reasoning before the turn
 /// ends as `empty` (and goes to the completion check). Each one is answered
@@ -154,6 +157,8 @@ pub struct ChatHub {
     /// hands it over with [`Self::with_jobs`], so the hub and the skills
     /// share one registry.
     pub jobs:          Arc<agents::JobRegistry>,
+    /// The delegated agents running now (`agents::crew`).
+    pub crew:          Arc<agents::crew::Crew>,
     /// Durable objective per session (`agents::goal`), restored from the
     /// log's latest `GoalChange` on load.
     pub goals:         Arc<Mutex<HashMap<u64, Goal>>>,
@@ -180,6 +185,8 @@ pub struct ChatHub {
     /// `Schedule` rows kept resident so the timer never re-reads a log to
     /// find out nothing is due.
     pub schedules:     Arc<Mutex<HashMap<u64, Vec<sica_core::project::ScheduleRecord>>>>,
+    /// The scheduled tasks (port plan Wave 5), which no session owns.
+    pub tasks:         Arc<agents::tasks::Store>,
     /// Sessions whose approval policy is `never` (guide §10.2): an `Ask`
     /// is refused deterministically instead of reaching the broker.
     /// Restored from the log's `Command { name: "approval" }` rows.
@@ -218,8 +225,12 @@ struct ControlState {
     hooks:        Arc<hooks::HookConfig>,
     /// Where an orchestrated run's durable rows go (§6.11).
     runs:         Arc<dyn agents::subagent::RunNotifier>,
+    /// Where a delegated child's conversation is recorded (port plan 4.1).
+    children:     Arc<dyn agents::subagent::ChildSessions>,
     /// See [`ChatHub::schedules`].
     schedules:    Arc<Mutex<HashMap<u64, Vec<sica_core::project::ScheduleRecord>>>>,
+    /// See [`ChatHub::tasks`].
+    tasks:        Arc<agents::tasks::Store>,
     /// See [`ChatHub::approval_never`].
     approval_never: Arc<Mutex<HashSet<u64>>>,
     /// See [`ChatHub::memory`].
@@ -301,6 +312,7 @@ impl ControlState {
             .with_plan_active(plan)
             .with_cwd(Some(root))
             .with_runs(self.runs.clone())
+            .with_children(self.children.clone())
             .with_policies(policies)
             .with_ask_denied(self.approval_never.lock().await.contains(&session_id));
         if let Some(fs) = self.failure_sink.clone() {
@@ -309,8 +321,9 @@ impl ControlState {
         // `subagent-fork` seeds its child from this; absent on a session
         // whose first turn has not finished yet, and the skill says so
         // rather than silently running a fresh child.
-        if let Some(seed) = fork_seed(sessions, session_id).await {
+        if let Some((seed, system)) = fork_seed(sessions, session_id).await {
             sub = sub.with_fork_seed(seed);
+            sub.fork_system = system;
         }
         sub
     }
@@ -574,6 +587,18 @@ impl ControlState {
             }
         } else if agents::control::is_schedule_skill(name) {
             (self.schedule_control(sessions, name, args, session_id).await, false)
+        } else if agents::tasks::is_task_skill(name) {
+            let cwd = session_cwd(sessions, session_id).await;
+            let by = agents::tasks::Caller { session_id, cwd: &cwd, source };
+            let done = agents::tasks::control(&self.tasks, name, args, &by, now_secs());
+            if done.is_ok() && name != agents::tasks::TASK_LIST_NAME {
+                self.events.emit(Event::ScheduledTasksChanged { tasks: self.tasks.list() });
+            }
+            let outcome = match done {
+                Ok(summary) => agents::SkillOutcome { ok: true, summary },
+                Err(e) => fail(&e),
+            };
+            (outcome, false)
         } else if agents::remember::is_memory_skill(name) {
             (self.memory_control(sessions, name, args, session_id).await, false)
         } else if name == agents::goal::CREATE_GOAL_NAME {
@@ -735,7 +760,7 @@ impl ControlState {
             return BatchEnd::Aborted;
         }
         if over_limit {
-            let msg = format!("tool-hop limit ({MAX_TOOL_HOPS}) reached — call not executed");
+            let msg = format!("tool-hop limit ({}) reached — call not executed", max_tool_hops());
             append_tool_result(sessions, session_id, call_seq, &call.name, Some(&call.id), false, &msg, true)
                 .await;
             let args = serde_json::from_str(&call.arguments)
@@ -1138,6 +1163,7 @@ impl ChatHub {
             meters:       Arc::new(Mutex::new(HashMap::new())),
             inbox:        Arc::new(Inbox::new()),
             jobs:         Arc::new(agents::JobRegistry::new()),
+            crew:         Arc::default(),
             goals:        Arc::new(Mutex::new(HashMap::new())),
             goal_armed:   Arc::new(Mutex::new(HashSet::new())),
             auto_cont:    Arc::new(Mutex::new(HashMap::new())),
@@ -1147,6 +1173,7 @@ impl ChatHub {
                 sica_core::paths::workspaces_file(),
             )),
             schedules:    Arc::new(Mutex::new(HashMap::new())),
+            tasks:        Arc::new(agents::tasks::Store::open_default()),
             approval_never: Arc::new(Mutex::new(HashSet::new())),
             memory:       Arc::new(agents::long_term::Store::open_default()),
         }
@@ -1165,8 +1192,10 @@ impl ChatHub {
     /// a session that has not been flushed yet still groups correctly.
     pub async fn session_facts(&self) -> Vec<crate::workspaces::SessionFacts> {
         let g = self.sessions.lock().await;
+        // A delegated child belongs to its parent, not to a workspace.
         let mut out: Vec<crate::workspaces::SessionFacts> = g
             .values()
+            .filter(|s| s.delegated_from().is_none())
             .map(|s| crate::workspaces::SessionFacts {
                 id:       s.id,
                 cwd:      s.cwd(),
@@ -1217,6 +1246,7 @@ impl ChatHub {
             let mut schedules = hub.schedules.try_lock().expect("fresh ChatHub");
             let mut approval_never = hub.approval_never.try_lock().expect("fresh ChatHub");
             let mut max_goal = 0;
+            let mut lost_agents: HashMap<u64, Vec<String>> = HashMap::new();
             for mut s in loaded {
                 // A log the last process left mid-turn, or with jobs
                 // running, is closed and briefed before anything reads it
@@ -1224,6 +1254,9 @@ impl ChatHub {
                 // call.
                 let r = crate::repair::repair(&mut s);
                 if !r.is_empty() {
+                    if let Some((parent, name, _)) = s.delegated_from().filter(|_| r.turn.is_some()) {
+                        lost_agents.entry(parent).or_default().push(format!("`{name}`"));
+                    }
                     if let Err(e) = sessions_store::flush(&mut s) {
                         warn!(error = %e, session = s.id, "flush session (restart repair) failed");
                     }
@@ -1264,6 +1297,23 @@ impl ChatHub {
                     goals.insert(s.id, goal);
                 }
                 g.insert(s.id, s);
+            }
+            for (parent, names) in lost_agents {
+                let Some(log) = g.get_mut(&parent) else { continue };
+                log.append(EventKind::ContextInjected {
+                    surface: SurfaceOp::Append,
+                    source:  ContextSource::RestartNotice,
+                    content: format!(
+                        "The app restarted while agent(s) {} were working for this session. They \
+                         were cut off and no report is coming; `{}` continues one from where its \
+                         conversation stopped.",
+                        names.join(", "),
+                        agents::delegate::SEND_MESSAGE_NAME,
+                    ),
+                });
+                if let Err(e) = sessions_store::flush(log) {
+                    warn!(error = %e, session = parent, "flush session (lost agents) failed");
+                }
             }
             hub.next_goal_id.store(max_goal + 1, Ordering::Relaxed);
         }
@@ -1309,7 +1359,16 @@ impl ChatHub {
                 self.sessions.clone(),
                 self.event_sink.clone(),
             )),
+            children:     Arc::new(ChildBridge {
+                sessions:  self.sessions.clone(),
+                events:    self.event_sink.clone(),
+                next_id:   self.next_id.clone(),
+                next_turn: self.next_turn.clone(),
+                crew:      self.crew.clone(),
+                hub:       Some(self.clone()),
+            }),
             schedules:    self.schedules.clone(),
+            tasks:        self.tasks.clone(),
             approval_never: self.approval_never.clone(),
             memory:       self.memory.clone(),
             // Harness commands are the user acting directly; a turn task
@@ -1335,16 +1394,31 @@ impl ChatHub {
     pub async fn list_sessions(&self) -> Vec<SessionMeta> {
         let g = self.sessions.lock().await;
         let scheduled = self.schedules.lock().await;
+        let tasks = self.tasks.list();
+        let has_task = |id: u64| {
+            tasks.iter().any(|t| {
+                t.status == protocol::TaskStatus::Active && t.target.session() == Some(id)
+            })
+        };
         let mut out: Vec<SessionMeta> = g
             .values()
-            .filter(|s| !s.archived())
+            // A child leaves the list with its parent.
+            .filter(|s| {
+                !s.archived()
+                    && !s.delegated_from().is_some_and(|(p, ..)| g.get(&p).is_some_and(|p| p.archived()))
+            })
             .map(|s| SessionMeta {
                 id: s.id,
                 title: s.title(),
                 created_at: s.created_at(),
                 updated_at: s.updated_at(),
                 cwd: s.cwd(),
-                scheduled: scheduled.get(&s.id).is_some_and(|r| !r.is_empty()),
+                scheduled: scheduled.get(&s.id).is_some_and(|r| !r.is_empty()) || has_task(s.id),
+                child_of: s.delegated_from().map(|(parent, name, call_seq)| protocol::ChildOf {
+                    session_id: parent,
+                    name: name.to_string(),
+                    call_seq,
+                }),
             })
             .collect();
         out.sort_by_key(|s| s.created_at);
@@ -1676,7 +1750,24 @@ impl ChatHub {
         // A turn still running has no log left to write to, and would go on
         // spending the model on a session nobody can open.
         self.interrupt_session(id).await;
-        let removed = self.sessions.lock().await.remove(&id).is_some();
+        self.crew.stop_all(id);
+        let (removed, children) = {
+            let mut g = self.sessions.lock().await;
+            let removed = g.remove(&id).is_some();
+            // Its delegated agents' conversations are part of it.
+            let children: Vec<u64> = g
+                .values()
+                .filter(|s| s.delegated_from().is_some_and(|(p, ..)| p == id))
+                .map(|s| s.id)
+                .collect();
+            for child in &children {
+                g.remove(child);
+            }
+            (removed, children)
+        };
+        for child in children {
+            sessions_store::delete(child);
+        }
         if removed {
             sessions_store::delete(id);
             self.inbox.clear(id).await;
@@ -1719,6 +1810,20 @@ impl ChatHub {
         }
         self.publish_workspaces().await;
         Ok(())
+    }
+
+    /// Why a message may not be sent to this session: a delegated agent's
+    /// conversation ran on a system prompt and tools of its own, and the
+    /// turn loop here would answer as a different agent. The agent that
+    /// started it can continue it (`send-message`); a fork is how a person
+    /// picks it up.
+    pub async fn read_only_reason(&self, id: u64) -> Option<String> {
+        let g = self.sessions.lock().await;
+        let (parent, name, _) = g.get(&id)?.delegated_from()?;
+        Some(format!(
+            "this is the conversation of agent `{name}`, started by session {parent}; it cannot be \
+             continued here — fork it to carry on from it yourself"
+        ))
     }
 
     pub async fn rename_session(&self, id: u64, title: &str) -> bool {
@@ -1802,9 +1907,17 @@ impl ChatHub {
         if !jobs.is_empty() {
             out.push(format!("{} background job(s) ({})", jobs.len(), jobs.join(", ")));
         }
+        let agents = self.crew.running(id);
+        if !agents.is_empty() {
+            out.push(format!("{} agent(s) ({})", agents.len(), agents.join(", ")));
+        }
         let reminders = self.schedules.lock().await.get(&id).map(|r| r.len()).unwrap_or(0);
         if reminders > 0 {
             out.push(format!("{reminders} reminder(s)"));
+        }
+        let tasks = self.tasks.bound_to(id).len();
+        if tasks > 0 {
+            out.push(format!("{tasks} scheduled task(s)"));
         }
         out
     }
@@ -1827,6 +1940,7 @@ impl ChatHub {
                 ));
             }
             self.interrupt_session(id).await;
+            self.crew.stop_all(id);
             for job in self.jobs.list(id).into_iter().filter(|j| j.status.is_running()) {
                 let _ = self.jobs.kill(id, &job.id, true);
             }
@@ -1851,6 +1965,13 @@ impl ChatHub {
                 .await;
             }
             self.control().refold_schedules(&self.sessions, id).await;
+            // Paused rather than deleted: a task is not the session's own.
+            for task in self.tasks.bound_to(id) {
+                if let Err(e) = self.tasks.stop_for(task.id, format!("session {id} was archived")) {
+                    warn!(error = %e, task = task.id, "pause scheduled task failed");
+                }
+            }
+            self.publish_tasks();
         }
         let mut g = self.sessions.lock().await;
         let Some(log) = g.get_mut(&id) else { return Err(format!("session {id} not found")) };
@@ -1898,6 +2019,7 @@ impl ChatHub {
                 updated_at: s.updated_at(),
                 cwd: s.cwd(),
                 scheduled: false,
+                child_of: None,
             })
             .collect();
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -2097,6 +2219,11 @@ impl ChatHub {
 
     /// Cancel the in-flight turn (if any) for `session_id`. Idempotent.
     pub async fn interrupt_session(&self, session_id: u64) {
+        // An agent's own session: Stop means that agent, wherever its
+        // parent is.
+        if self.crew.stop(session_id) {
+            return;
+        }
         if let Some((_, tok)) = self.active_turns.lock().await.get(&session_id) {
             tok.cancel();
         }
@@ -2663,7 +2790,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
         }
         self.enqueue(
             session_id,
-            Inbound::Inject { content: text, source: ContextSource::Injected },
+            Inbound::Inject { content: text, source: ContextSource::Injected, wake: false },
         )
         .await;
     }
@@ -2682,6 +2809,97 @@ available: {}  (`/agent off` clears)", names.join(", "))
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let hub = self.clone();
         Box::pin(async move { hub.start_turn(session_id, text, images, source, None).await })
+    }
+
+    /// What an idle session should do without being asked, if anything.
+    ///
+    /// An armed goal opens its next round, but only once the agents it has
+    /// running are done (dsh port plan 4.5): a round started beside them
+    /// would do their work again. Without a goal, a notice that may wake
+    /// the session does (D1), while the request it serves has auto-continues
+    /// left.
+    async fn machine_next(&self, session_id: u64) -> Option<MachineNext> {
+        let control = self.control();
+        if let Some(goal) = control.goal(session_id).await {
+            if goal.rounds_left() && control.armed(session_id).await {
+                return self.crew.running(session_id).is_empty().then_some(MachineNext::Round(goal));
+            }
+        }
+        if !self.inbox.has_wake(session_id).await {
+            return None;
+        }
+        if control.auto_continues(session_id).await.budget_left() {
+            return Some(MachineNext::Wake);
+        }
+        self.event_sink.emit(Event::LogLine {
+            level:   "WARN".into(),
+            message: format!(
+                "background work of session {session_id} ended, but the request has no \
+                 auto-continues left — the model reads it with your next message"
+            ),
+        });
+        None
+    }
+
+    /// Start what [`Self::machine_next`] chose. The session's slot is
+    /// already held. Both are paid for *before* they run: a round or a wake
+    /// that crashes must still cost one, or it would repeat until the
+    /// process died.
+    async fn run_machine(&self, session_id: u64, next: MachineNext) {
+        let control = self.control();
+        let (prompt, source, message) = match next {
+            MachineNext::Round(goal) => {
+                let goal = agents::goal::start_round(&goal);
+                let message = format!("goal round {}/{} starting", goal.rounds_started, goal.max_rounds);
+                let prompt = agents::goal::round_prompt(&goal);
+                control.put_goal(&self.sessions, session_id, goal).await;
+                (prompt, TurnSource::GoalRound, message)
+            }
+            MachineNext::Wake => {
+                let n = control.bump_auto_continue(session_id).await;
+                let message = format!(
+                    "background work ended — continuing ({n}/{} auto-continues)",
+                    verdict::MAX_AUTO_CONTINUES
+                );
+                (String::new(), TurnSource::Wake, message)
+            }
+        };
+        self.event_sink.emit(Event::LogLine { level: "INFO".into(), message });
+        tokio::spawn(self.start_boxed(session_id, prompt, Vec::new(), source));
+    }
+
+    /// Work the model left running has ended and its notice is in the
+    /// inbox. A running turn reads it there; a session whose last turn
+    /// ended by itself starts another. One the person stopped, or archived,
+    /// stays as it is.
+    pub async fn wake_if_idle(&self, session_id: u64) {
+        let ended_itself = {
+            let g = self.sessions.lock().await;
+            g.get(&session_id).is_some_and(|log| {
+                !log.archived()
+                    && log.events.iter().rev().find_map(|e| match &e.kind {
+                        EventKind::TurnEnd { finish_reason, .. } => Some(finish_reason != "interrupted"),
+                        _ => None,
+                    }) == Some(true)
+            })
+        };
+        if !ended_itself {
+            return;
+        }
+        // Decided and reserved under one lock, so two notices arriving
+        // together start one turn, and a turn just ending sees the notice
+        // itself.
+        let next = {
+            let mut guard = self.active_turns.lock().await;
+            if guard.contains_key(&session_id) || !self.inbox.has_wake(session_id).await {
+                return;
+            }
+            let Some(next) = self.machine_next(session_id).await else { return };
+            let marker = self.next_marker.fetch_add(1, Ordering::Relaxed);
+            guard.insert(session_id, (marker, CancellationToken::new()));
+            next
+        };
+        self.run_machine(session_id, next).await;
     }
 
     /// Accept a user message: queue it when a turn is already running,
@@ -2869,7 +3087,8 @@ available: {}  (`/agent off` clears)", names.join(", "))
         // written: a denied prompt must leave no trace of a turn that never
         // happened. The session's log may not exist yet — the hook's own
         // rows and any injected context land once it does, below.
-        let prompt_hooks = if self.hooks.for_event(hooks::HookEvent::UserPromptSubmit).is_empty() {
+        let woken = source == TurnSource::Wake;
+        let prompt_hooks = if woken || self.hooks.for_event(hooks::HookEvent::UserPromptSubmit).is_empty() {
             hooks::Merged::default()
         } else {
             hooks::run_event(
@@ -3045,10 +3264,14 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     });
                 }
             }
-            user_seq = log.append(EventKind::UserMessage {
-                surface: SurfaceOp::Append,
-                content: text.clone(),
-                images: images.clone(),
+            // A woken turn's input is the notice waiting in the inbox,
+            // which the first hop claims.
+            user_seq = (!woken).then(|| {
+                log.append(EventKind::UserMessage {
+                    surface: SurfaceOp::Append,
+                    content: text.clone(),
+                    images: images.clone(),
+                })
             });
             log.append(EventKind::TurnStart { turn_id: outer_turn, source });
             // First message into a still-placeholder session: name it from
@@ -3094,7 +3317,9 @@ available: {}  (`/agent off` clears)", names.join(", "))
 
         // The durable handle for this prompt, so the transcript can offer an
         // edit on it without first reloading the session from disk.
-        self.event_sink.emit(Event::UserMessageStored { session_id, seq: user_seq });
+        if let Some(seq) = user_seq {
+            self.event_sink.emit(Event::UserMessageStored { session_id, seq });
+        }
 
         // Register a cancellation token for this session. If a previous turn
         // is still in flight (shouldn't normally happen — the FE gates Send
@@ -3226,7 +3451,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                             })
                             .await;
                         }
-                        Inbound::Inject { content, source } => {
+                        Inbound::Inject { content, source, .. } => {
                             event_sink.emit(Event::LogLine {
                                 level:   "INFO".into(),
                                 message: format!("context injected ({})", source.label()),
@@ -3835,7 +4060,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 // Consecutive read-only calls overlap (§6.2); the batch
                 // runner preserves model order for every append.
                 if native_tools && !out.tool_calls.is_empty() {
-                    let over_limit = hops >= MAX_TOOL_HOPS;
+                    let over_limit = hops >= max_tool_hops();
                     if !over_limit {
                         hops += 1;
                     }
@@ -3868,7 +4093,8 @@ available: {}  (`/agent off` clears)", names.join(", "))
                         event_sink.emit(Event::LogLine {
                             level: "WARN".into(),
                             message: format!(
-                                "tool-hop limit ({MAX_TOOL_HOPS}) reached — aborting further skill calls"
+                                "tool-hop limit ({}) reached — aborting further skill calls",
+                                max_tool_hops()
                             ),
                         });
                         finish = "hop-limit";
@@ -3896,7 +4122,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                         &out.content,
                         |name| skills.by_name.contains_key(name),
                     ) {
-                        if !resampled && hops < MAX_TOOL_HOPS && last_assistant_seq > 0 {
+                        if !resampled && hops < max_tool_hops() && last_assistant_seq > 0 {
                             resampled = true;
                             let why = format!("malformed tool call ({reason}) — resampled");
                             warn!(session_id, "assistant emitted {reason} — resampling once");
@@ -3926,7 +4152,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                             }
                             continue;
                         }
-                        let retrying = !syntax_nudged && hops < MAX_TOOL_HOPS;
+                        let retrying = !syntax_nudged && hops < max_tool_hops();
                         let msg = format!(
                             "assistant emitted {reason} — no skill ran; {}",
                             if retrying {
@@ -4000,9 +4226,10 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     finish = "error";
                     break;
                 }
-                if hops >= MAX_TOOL_HOPS {
+                if hops >= max_tool_hops() {
                     let msg = format!(
-                        "tool-hop limit ({MAX_TOOL_HOPS}) reached — aborting further skill calls"
+                        "tool-hop limit ({}) reached — aborting further skill calls",
+                        max_tool_hops()
                     );
                     event_sink.emit(Event::LogLine { level: "WARN".into(), message: msg.clone() });
                     append_tool_result(&sessions_map, session_id, call_seq, &call.skill, None, false, &msg, true)
@@ -4140,7 +4367,18 @@ available: {}  (`/agent off` clears)", names.join(", "))
             // model most often announces its next step and stops.
             let mut auto_continue: Option<String> = None;
             let continuation = matches!(control.turn_source, TurnSource::AutoContinue);
-            if verdict::needs_check(finish, continuation) {
+            let woken = matches!(control.turn_source, TurnSource::Wake);
+            // A woken turn that ended itself read what it was woken for:
+            // not a stalled one.
+            if woken && finish == "done" {
+                control.refund_auto_continue(session_id).await;
+            }
+            // Ended on purpose, with work still out: its end starts the next
+            // turn, and continuing now would only make the model poll.
+            let waiting = finish == "done"
+                && (!hub.crew.running(session_id).is_empty()
+                    || hub.jobs.list(session_id).iter().any(|j| j.status.is_running()));
+            if verdict::needs_check(finish, continuation) && !waiting {
                 let (objective, digest, progressed) = {
                     let g = sessions_map.lock().await;
                     match g.get(&session_id) {
@@ -4155,7 +4393,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 // A continuation that got work done is not a stalled one
                 // (`verdict::Spent`): long jobs keep going while each turn
                 // moves them, and still stop when two in a row do not.
-                if continuation && progressed {
+                if (continuation || woken) && progressed {
                     control.refund_auto_continue(session_id).await;
                 }
                 let ended = if finish == "done" {
@@ -4250,6 +4488,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 Followup(String, Vec<UserImage>),
                 AutoContinue(String),
                 GoalRound(Goal),
+                Wake,
                 Idle,
             }
             let next = {
@@ -4277,13 +4516,10 @@ available: {}  (`/agent off` clears)", names.join(", "))
                     // unfinished *and* burn a round.
                     Next::AutoContinue(prompt)
                 } else {
-                    match control.goal(session_id).await {
-                        Some(goal)
-                            if goal.rounds_left() && control.armed(session_id).await =>
-                        {
-                            Next::GoalRound(goal)
-                        }
-                        _ => Next::Idle,
+                    match hub.machine_next(session_id).await {
+                        Some(MachineNext::Round(goal)) => Next::GoalRound(goal),
+                        Some(MachineNext::Wake) => Next::Wake,
+                        None => Next::Idle,
                     }
                 };
                 if mine && matches!(next, Next::Idle) {
@@ -4333,25 +4569,11 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 // rounds left, going idle opens the next round instead of
                 // ending the session's work.
                 Next::GoalRound(goal) => {
-                    let next_goal = agents::goal::start_round(&goal);
-                    let round = next_goal.rounds_started;
-                    let max = next_goal.max_rounds;
-                    let prompt = agents::goal::round_prompt(&next_goal);
-                    // The round is recorded *before* it runs: a round that
-                    // crashes must still cost a round, or an objective that
-                    // crashes every time would loop until the process died.
-                    control.put_goal(&sessions_map, session_id, next_goal).await;
-                    event_sink.emit(Event::LogLine {
-                        level:   "INFO".into(),
-                        message: format!("goal round {round}/{max} starting"),
-                    });
-                    tokio::spawn(hub.start_boxed(
-                        session_id,
-                        prompt,
-                        Vec::new(),
-                        TurnSource::GoalRound,
-                    ));
+                    hub.run_machine(session_id, MachineNext::Round(goal)).await;
                 }
+                // A job or an agent ended between this turn's last request
+                // and now (D1): its notice is waiting, so go on reading.
+                Next::Wake => hub.run_machine(session_id, MachineNext::Wake).await,
                 Next::Idle => {}
             }
 
@@ -4369,7 +4591,7 @@ available: {}  (`/agent off` clears)", names.join(", "))
                 let g = sessions_map.lock().await;
                 let Some(log) = g.get(&session_id) else { return };
                 let title_is_auto = log.title() == provisional_title;
-                log.user_message_count() == 1 && title_is_auto && !last_assistant.is_empty()
+                !woken && log.user_message_count() == 1 && title_is_auto && !last_assistant.is_empty()
             };
 
             if trigger_title {
@@ -4588,6 +4810,276 @@ impl agents::subagent::RunNotifier for WorkflowBridge {
     }
 }
 
+/// What a session does next on its own. See [`ChatHub::machine_next`].
+enum MachineNext {
+    Round(Goal),
+    Wake,
+}
+
+/// `RequestEnvelope.options` of a child running on its parent's prompt.
+const SHARED_PROMPT: &str = r#"{"shared_prompt":true}"#;
+
+/// Gives a delegated child a session of its own (dsh port plan 4.1).
+pub struct ChildBridge {
+    sessions:  Sessions,
+    events:    Arc<dyn EventSink>,
+    next_id:   Arc<AtomicU64>,
+    next_turn: Arc<AtomicU64>,
+    crew:      Arc<agents::crew::Crew>,
+    /// Who a background child reports to. `None` in tests of the log alone.
+    hub:       Option<ChatHub>,
+}
+
+#[async_trait::async_trait]
+impl agents::subagent::ChildSessions for ChildBridge {
+    fn crew(&self) -> Arc<agents::crew::Crew> {
+        self.crew.clone()
+    }
+
+    async fn board(&self, root: u64) -> Vec<sica_core::project::TeamTask> {
+        let g = self.sessions.lock().await;
+        g.get(&root).map(|log| sica_core::project::team_tasks(&log.events).0).unwrap_or_default()
+    }
+
+    async fn change_board(
+        &self,
+        root: u64,
+        agent: &str,
+        about: Option<u32>,
+        change: agents::subagent::BoardChange,
+    ) -> Result<(sica_core::project::TeamTask, Vec<sica_core::project::TeamTask>), String> {
+        let mut g = self.sessions.lock().await;
+        let mut members = vec![agents::delegate::LEAD.to_string()];
+        let mut own_log = root;
+        for s in g.values() {
+            if let Some((_, name, _)) = s.delegated_from().filter(|(p, ..)| *p == root) {
+                members.push(name.to_string());
+                if name == agent {
+                    own_log = s.id;
+                }
+            }
+        }
+        let Some(log) = g.get(&root) else { return Err(format!("session {root} is gone")) };
+        let (tasks, next_id) = sica_core::project::team_tasks(&log.events);
+        // What the agent did since it claimed the task, by its own log: the
+        // board's own tools are bookkeeping, not evidence.
+        let since = about.and_then(|id| tasks.iter().find(|t| t.id == id)?.claimed_at);
+        let worked = since.is_some_and(|since| {
+            g.get(&own_log).is_some_and(|s| {
+                s.events.iter().rev().take_while(|e| e.ts >= since).any(|e| {
+                    matches!(&e.kind, EventKind::ToolResult { ok: true, skill, .. }
+                        if !skill.starts_with("task-"))
+                })
+            })
+        });
+        members.sort();
+        let caller = agents::board::Caller {
+            name: agent.to_string(),
+            members,
+            worked,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let task = change(&tasks, next_id, &caller)?;
+        let log = g.get_mut(&root).expect("read above");
+        log.append(EventKind::TeamTask { task: task.clone(), by: caller.name });
+        if let Err(e) = sessions_store::flush(log) {
+            warn!(error = %e, session_id = root, "flush session (task board) failed");
+        }
+        let (tasks, _) = sica_core::project::team_tasks(&log.events);
+        Ok((task, tasks))
+    }
+
+    async fn list(&self, parent: u64) -> Vec<(String, String)> {
+        let g = self.sessions.lock().await;
+        let mut rows: Vec<(u64, String, String)> = g
+            .values()
+            .filter_map(|s| {
+                let (p, name, _) = s.delegated_from()?;
+                let title = s.title();
+                let about = title.strip_prefix(&format!("{name}: ")).unwrap_or(&title).to_string();
+                (p == parent).then(|| (s.id, name.to_string(), about))
+            })
+            .collect();
+        rows.sort_by_key(|r| r.0);
+        rows.into_iter().map(|(_, name, about)| (name, about)).collect()
+    }
+
+    async fn resume(
+        &self,
+        parent: u64,
+        name: &str,
+        message: String,
+    ) -> Result<agents::subagent::Resumed, String> {
+        let mut g = self.sessions.lock().await;
+        let log = g
+            .values_mut()
+            .find(|s| s.delegated_from().is_some_and(|(p, n, _)| p == parent && n == name))
+            .ok_or_else(|| format!("the conversation of agent `{name}` is gone"))?;
+        let (system, shared) = log
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::RequestEnvelope { system, options, .. } => {
+                    Some((system.clone(), options == SHARED_PROMPT))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("agent `{name}` has no recorded prompt to continue on"))?;
+        let turn_id = self.next_turn.fetch_add(1, Ordering::Relaxed);
+        log.append(EventKind::TurnStart { turn_id, source: TurnSource::Agent });
+        log.append(EventKind::ContextInjected {
+            surface: SurfaceOp::Append,
+            source:  ContextSource::AgentMessage { from: agents::delegate::LEAD.into() },
+            content: message,
+        });
+        let session_id = log.id;
+        if let Err(e) = sessions_store::flush(log) {
+            warn!(error = %e, session_id, "flush session (continued child) failed");
+        }
+        let messages = wire_messages(&log.derive_messages(), false);
+        drop(g);
+        self.events.emit(Event::ChildSessionChanged { session_id, parent, running: true, ok: true });
+        Ok(agents::subagent::Resumed { session_id, turn_id, system, messages, shared })
+    }
+
+    async fn settled(&self, parent: u64, name: &str, notice: String, wake: bool) {
+        let Some(hub) = &self.hub else { return };
+        if !hub.session_exists(parent).await {
+            return;
+        }
+        hub.inbox
+            .push(parent, Inbound::Inject {
+                content: notice,
+                source:  ContextSource::AgentMessage { from: name.to_string() },
+                wake,
+            })
+            .await;
+        self.events.emit(Event::LogLine {
+            level:   "INFO".into(),
+            message: format!("agent {name} reported to session {parent}"),
+        });
+        hub.wake_if_idle(parent).await;
+    }
+
+    async fn open(
+        &self,
+        start: agents::subagent::ChildStart,
+    ) -> Result<(u64, u64, String), String> {
+        let mut g = self.sessions.lock().await;
+        let taken: HashSet<String> = g
+            .values()
+            .filter_map(|s| s.delegated_from())
+            .filter(|(parent, ..)| *parent == start.parent)
+            .map(|(_, name, _)| name.to_string())
+            .collect();
+        let name = match start.name {
+            Some(name) if taken.contains(&name) => {
+                return Err(format!("an agent named `{name}` already exists here — pick another name"))
+            }
+            Some(name) => name,
+            None => (1u32..)
+                .map(|n| format!("agent-{n}"))
+                .find(|n| !taken.contains(n))
+                .expect("an unbounded range"),
+        };
+        let Some(parent) = g.get(&start.parent) else {
+            return Err(format!("session {} is gone", start.parent));
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let title = format!("{name}: {}", first_line(&start.task, 60));
+        let cut = start
+            .inherits
+            .then(|| parent.events.iter().rposition(|e| matches!(e.kind, EventKind::TurnEnd { .. })))
+            .flatten();
+        let mut log = match cut {
+            Some(cut) => {
+                let through_seq = parent.events[cut].seq;
+                // The parent's reminders and goal are the parent's: copied,
+                // a reload would fire each reminder twice.
+                let events: Vec<_> = parent.events[..=cut]
+                    .iter()
+                    .filter(|e| {
+                        !matches!(
+                            e.kind,
+                            EventKind::Schedule { .. }
+                                | EventKind::GoalChange { .. }
+                                | EventKind::TeamTask { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let mut log = SessionLog::fork(id, title, &events, events.len() - 1);
+                log.append(EventKind::Forked { from: start.parent, through_seq });
+                log
+            }
+            None => SessionLog::new_in(id, title, parent.cwd()),
+        };
+        let turn_id = self.next_turn.fetch_add(1, Ordering::Relaxed);
+        log.append(EventKind::DelegatedFrom {
+            parent:   start.parent,
+            name:     name.clone(),
+            call_seq: start.call_seq,
+        });
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&start.system, &mut hasher);
+        log.append(EventKind::RequestEnvelope {
+            fingerprint: std::hash::Hasher::finish(&hasher),
+            system:      start.system,
+            tools:       String::new(),
+            options:     if start.shared { SHARED_PROMPT.into() } else { String::new() },
+        });
+        log.append(EventKind::TurnStart { turn_id, source: TurnSource::Agent });
+        log.append(EventKind::ContextInjected {
+            surface: SurfaceOp::Append,
+            source:  ContextSource::AgentMessage { from: agents::delegate::LEAD.into() },
+            content: start.message,
+        });
+        if let Err(e) = sessions_store::flush(&mut log) {
+            warn!(error = %e, session_id = id, "flush session (delegated child) failed");
+        }
+        g.insert(id, log);
+        drop(g);
+        self.events.emit(Event::ChildSessionChanged {
+            session_id: id,
+            parent: start.parent,
+            running: true,
+            ok: true,
+        });
+        Ok((id, turn_id, name))
+    }
+
+    async fn append(&self, session_id: u64, kind: EventKind) -> Option<u64> {
+        append_event(&self.sessions, session_id, kind).await
+    }
+
+    async fn finish(&self, session_id: u64, turn_id: u64, reason: &str, hops: u8) {
+        append_event(&self.sessions, session_id, EventKind::TurnEnd {
+            turn_id,
+            finish_reason: reason.to_string(),
+            hops,
+        })
+        .await;
+        let parent = {
+            let g = self.sessions.lock().await;
+            g.get(&session_id).and_then(|s| s.delegated_from().map(|(p, ..)| p))
+        };
+        if let Some(parent) = parent {
+            let ok = reason == "stop";
+            self.events.emit(Event::ChildSessionChanged { session_id, parent, running: false, ok });
+        }
+    }
+}
+
+/// The first line of `text`, at most `cap` characters.
+fn first_line(text: &str, cap: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= cap {
+        return line.to_string();
+    }
+    format!("{}…", line.chars().take(cap).collect::<String>().trim_end())
+}
+
 /// One folded run on the wire.
 pub fn run_dump(run: sica_core::project::Run) -> protocol::WorkflowRunDump {
     protocol::WorkflowRunDump {
@@ -4627,12 +5119,9 @@ pub(crate) async fn session_cwd(sessions: &Sessions, session_id: u64) -> PathBuf
 }
 
 /// Snapshot the volatile runtime facts (time, cwd, os, model, permission
-/// mode, plan mode) as a user-role message. The new snapshot shadows its
-/// predecessor at the position the first one took, so one copy is ever
-/// model-visible and the system-prompt prefix is never touched. Called once
-/// per turn — dsh's refresh throttle. When the predecessor was itself
-/// shadowed by a compaction, the new snapshot appends fresh instead of
-/// replacing a span that is no longer on the surface.
+/// mode) as a user-role message. Called once per turn, but appends only when
+/// something in it changed; returns whether it did. Earlier snapshots stay
+/// where they are, so nothing already sent is ever rewritten.
 fn append_runtime_context(
     log: &mut SessionLog,
     model: &str,
@@ -4658,9 +5147,9 @@ fn append_runtime_context(
     let body = agents::prompt::runtime_context_body(&vars);
 
     // Append on change, never replace (dsh port plan 2.1). Replacing the
-    // previous snapshot in place rewrote bytes near the front of the
-    // history on every turn, which threw away the server's prompt cache
-    // from there on. A snapshot is appended when a fact other than the
+    // previous snapshot changed the request from that snapshot on, so the
+    // server had to read the whole previous turn again at every turn
+    // (docs/notes/2026-12-18-stable-prefix.md has the trace). A snapshot is appended when a fact other than the
     // clock differs from the newest one still in view, when the clock in
     // that one is more than ten minutes old, or when none is in view (a
     // compaction folded it away).
@@ -4932,7 +5421,14 @@ fn plan_policy_text() -> String {
 /// mid-turn would hand the child an assistant message whose tool results
 /// have not landed yet. The child converses in the text protocol whatever
 /// the parent uses, so tool roles are downgraded here too.
-async fn fork_seed(sessions: &Sessions, session_id: u64) -> Option<Arc<Vec<ChatMessage>>> {
+///
+/// With it, the system prompt of the parent's newest request when that
+/// request spoke the text protocol too: a fork that sends the same bytes
+/// reuses what the server has just read (port plan 4.3).
+async fn fork_seed(
+    sessions: &Sessions,
+    session_id: u64,
+) -> Option<(Arc<Vec<ChatMessage>>, Option<Arc<str>>)> {
     let g = sessions.lock().await;
     let log = g.get(&session_id)?;
     let cut = log
@@ -4943,7 +5439,13 @@ async fn fork_seed(sessions: &Sessions, session_id: u64) -> Option<Arc<Vec<ChatM
     if messages.is_empty() {
         return None;
     }
-    Some(Arc::new(wire_messages(&messages, false)))
+    let system = log.events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::RequestEnvelope { system, tools, .. } => {
+            Some((tools.is_empty() && !system.is_empty()).then(|| Arc::from(system.as_str())))
+        }
+        _ => None,
+    });
+    Some((Arc::new(wire_messages(&messages, false)), system.flatten()))
 }
 
 /// Whether a skill touches the filesystem in a way that could change the
@@ -5940,28 +6442,57 @@ impl ChatHub {
         session_id: u64,
         seq: u64,
         rating: i8,
+        category: Option<String>,
         note: Option<String>,
     ) -> Result<(), String> {
         if !(-1..=1).contains(&rating) {
             return Err(format!("rating must be -1, 0 or 1, got {rating}"));
         }
-        {
-            let g = self.sessions.lock().await;
-            let log = g.get(&session_id).ok_or_else(|| format!("session {session_id} not found"))?;
-            let is_assistant = log
-                .events
-                .iter()
-                .any(|e| e.seq == seq && matches!(e.kind, EventKind::AssistantMessage { .. }));
-            if !is_assistant {
-                return Err(format!("seq {seq} is not an assistant message"));
+        if let Some(c) = &category {
+            if !protocol::FEEDBACK_CATEGORIES.iter().any(|(id, _)| id == c) {
+                return Err(format!("unknown feedback category `{c}`"));
             }
         }
+        let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        let reply = {
+            let g = self.sessions.lock().await;
+            let log = g.get(&session_id).ok_or_else(|| format!("session {session_id} not found"))?;
+            log.events
+                .iter()
+                .find_map(|e| match &e.kind {
+                    EventKind::AssistantMessage { content, .. } if e.seq == seq => {
+                        Some(sica_core::retain::utf8_head(content, 400).to_string())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| format!("seq {seq} is not an assistant message"))?
+        };
         append_event(
             &self.sessions,
             session_id,
-            EventKind::MessageFeedback { seq_ref: seq, rating, note: note.filter(|n| !n.trim().is_empty()) },
+            EventKind::MessageFeedback {
+                seq_ref: seq,
+                rating,
+                category: category.clone(),
+                note: note.clone(),
+            },
         )
         .await;
+        // A bare thumbs-down says nothing anyone could act on.
+        if rating < 0 && (category.is_some() || note.is_some()) {
+            let category = category.as_deref().unwrap_or("other");
+            crate::incident::report(idealist::Trigger {
+                kind: "feedback".into(),
+                module: format!("feedback::{category}"),
+                message: format!(
+                    "{}\n\nThe rated reply (seq {seq}) began:\n{reply}",
+                    note.as_deref().unwrap_or("(no note)")
+                ),
+                origin: idealist::TriggerOrigin::Feedback,
+                session_id: Some(session_id),
+                ..Default::default()
+            });
+        }
         Ok(())
     }
 
@@ -6019,8 +6550,130 @@ impl ChatHub {
             loop {
                 tick.tick().await;
                 hub.deliver_due_schedules().await;
+                hub.deliver_due_tasks().await;
             }
         });
+    }
+
+    /// Push the scheduled tasks to the frontend.
+    pub fn publish_tasks(&self) {
+        self.event_sink.emit(Event::ScheduledTasksChanged { tasks: self.tasks.list() });
+    }
+
+    /// A button of Settings › Scheduled tasks.
+    pub async fn task_action(
+        &self,
+        id: u64,
+        rev: u64,
+        action: protocol::TaskAction,
+    ) -> Result<(), String> {
+        let done = self.tasks.act(id, Some(rev), action, now_secs());
+        // A refusal means the list on screen is old.
+        self.publish_tasks();
+        done?;
+        if action == protocol::TaskAction::RunNow {
+            let hub = self.clone();
+            tokio::spawn(async move { hub.deliver_due_tasks().await });
+        }
+        Ok(())
+    }
+
+    /// One pass over the scheduled tasks (port plan Wave 5). Whatever has to
+    /// wait is still due at the next one.
+    pub async fn deliver_due_tasks(&self) {
+        let _pass = self.tasks.pass.lock().await;
+        let now = now_secs();
+        let due = self.tasks.due(now);
+        if due.is_empty() || self.llm.lock().await.is_none() {
+            return;
+        }
+        let mut changed = false;
+        for task in due {
+            match self.deliver_task(&task, now).await {
+                Ok(sent) => changed |= sent,
+                Err(problem) => {
+                    changed = true;
+                    self.event_sink.emit(Event::LogLine {
+                        level:   "WARN".into(),
+                        message: format!("scheduled task \"{}\" was paused: {problem}", task.title),
+                    });
+                    if let Err(e) = self.tasks.stop_for(task.id, problem) {
+                        warn!(error = %e, task = task.id, "pause scheduled task failed");
+                    }
+                }
+            }
+        }
+        if changed {
+            self.publish_tasks();
+        }
+    }
+
+    /// Send one due task: `false` when it has to wait, an error when it
+    /// never can as it stands.
+    ///
+    /// A session that has a turn running is waited for, as for a reminder. A
+    /// new session is opened only when no session is working: they share one
+    /// model server, so a second conversation would slow both down.
+    async fn deliver_task(&self, task: &protocol::ScheduledTask, now: i64) -> Result<bool, String> {
+        let home = match task.target.session() {
+            None => None,
+            Some(id) => match self.sessions.lock().await.get(&id).map(|s| s.archived()) {
+                Some(false) => Some(id),
+                Some(true) => return Err(format!("session {id} is archived")),
+                // Its own session was deleted: it opens another.
+                None if matches!(task.target, protocol::TaskTarget::NewOnce { .. }) => None,
+                None => return Err(format!("session {id} no longer exists")),
+            },
+        };
+        if home.is_none() && !task.cwd.is_dir() {
+            return Err(format!("the folder {} is not there", task.cwd.display()));
+        }
+        // Claim the slot under the lock a send takes, as the reminders do.
+        let slot = (self.next_marker.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
+        {
+            let mut turns = self.active_turns.lock().await;
+            match home {
+                Some(id) if turns.contains_key(&id) => return Ok(false),
+                Some(id) => {
+                    turns.insert(id, slot.clone());
+                }
+                None if !turns.is_empty() => return Ok(false),
+                None => {}
+            }
+        }
+        let claim = match self.tasks.claim(task.id, now) {
+            Ok(Some(c)) => c,
+            other => {
+                if let Some(id) = home {
+                    self.active_turns.lock().await.remove(&id);
+                }
+                return other.map(|_| false);
+            }
+        };
+        let session_id = match home {
+            Some(id) => id,
+            None => {
+                let id = self.create_session_in(claim.task.cwd.clone(), None).await;
+                self.active_turns.lock().await.insert(id, slot);
+                self.rename_session(id, &agents::tasks::session_title(&claim)).await;
+                id
+            }
+        };
+        let delivery = protocol::TaskDelivery {
+            occurrence_at: claim.occurrence_at,
+            delivered_at: now,
+            session_id,
+        };
+        if let Err(e) = self.tasks.delivered(task.id, delivery) {
+            warn!(error = %e, task = task.id, "record scheduled delivery failed");
+        }
+        self.event_sink.emit(Event::LogLine {
+            level:   "INFO".into(),
+            message: format!("scheduled task \"{}\" sent to session {session_id}", claim.task.title),
+        });
+        let text = agents::tasks::framing(&claim);
+        tokio::spawn(self.start_boxed(session_id, text, Vec::new(), TurnSource::Schedule));
+        Ok(true)
     }
 
     /// One pass of the reminder owner. For every session with something
@@ -7032,6 +7685,7 @@ mod tests {
     /// authority check reads exactly that.
     fn control_as(source: TurnSource) -> (ControlState, Sessions, Arc<Capture>) {
         let cap = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
         let cs = ControlState {
             events: cap.clone(),
             failure_sink: None,
@@ -7047,11 +7701,272 @@ mod tests {
             turn_source: source,
             hooks: Arc::new(crate::hooks::HookConfig::default()),
             runs: Arc::new(NoRuns),
+            children: Arc::new(child_bridge(sessions.clone(), cap.clone())),
             schedules: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(agents::tasks::Store::at(scratch_store("control-tasks"))),
             approval_never: Arc::new(Mutex::new(HashSet::new())),
             memory: Arc::new(agents::long_term::Store::at(scratch_store("control"))),
         };
-        (cs, Arc::new(Mutex::new(HashMap::new())), cap)
+        (cs, sessions, cap)
+    }
+
+    fn child_bridge(sessions: Sessions, events: Arc<dyn EventSink>) -> ChildBridge {
+        ChildBridge {
+            sessions,
+            events,
+            next_id: Arc::new(AtomicU64::new(900)),
+            next_turn: Arc::new(AtomicU64::new(1)),
+            crew: Arc::default(),
+            hub: None,
+        }
+    }
+
+    fn child_start(parent: u64, name: Option<&str>, inherits: bool) -> agents::subagent::ChildStart {
+        agents::subagent::ChildStart {
+            parent,
+            call_seq: 7,
+            name: name.map(str::to_string),
+            task: "Count the crates\nand say how".into(),
+            message: "Agent lead sent a message: count".into(),
+            system: "You are a delegated agent".into(),
+            inherits,
+            shared: false,
+        }
+    }
+
+    /// Port plan 4.1: a child is a session with a name of its own under its
+    /// parent, its task is an agent's message rather than a person's, and
+    /// its turn closes.
+    #[tokio::test]
+    async fn a_child_gets_its_own_session_under_a_unique_name() {
+        use agents::subagent::ChildSessions as _;
+        // Ids far from any real session: deleting one removes its file.
+        const PARENT: u64 = 990_301;
+        let (hub, _rx) = hub();
+        let cap = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut bridge = child_bridge(hub.sessions.clone(), cap.clone());
+        bridge.next_id = Arc::new(AtomicU64::new(990_310));
+        hub.sessions.lock().await.insert(PARENT, SessionLog::new(PARENT, "Parent"));
+
+        let (a, turn, name) = bridge.open(child_start(PARENT, None, false)).await.unwrap();
+        assert_eq!(name, "agent-1");
+        let (b, _, name) = bridge.open(child_start(PARENT, None, false)).await.unwrap();
+        assert_eq!(name, "agent-2");
+        let refused = bridge.open(child_start(PARENT, Some("agent-1"), false)).await.unwrap_err();
+        assert!(refused.contains("already exists"), "{refused}");
+        bridge.finish(a, turn, "stop", 2).await;
+        assert!(cap.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            Event::ChildSessionChanged { session_id, parent: PARENT, running: false, ok: true } if *session_id == a
+        )));
+
+        {
+            let g = hub.sessions.lock().await;
+            let log = &g[&a];
+            assert_eq!(log.title(), "agent-1: Count the crates");
+            assert_eq!(log.delegated_from(), Some((PARENT, "agent-1", 7)));
+            assert_eq!(log.user_message_count(), 0, "no person wrote the task");
+            assert!(log.derive_messages().iter().any(|m| m.content.contains("Agent lead sent")));
+            assert!(matches!(log.events.last().unwrap().kind, EventKind::TurnEnd { .. }));
+        }
+        let list = hub.list_sessions().await;
+        let row = list.iter().find(|s| s.id == a).unwrap();
+        assert_eq!(row.child_of.as_ref().map(|c| (c.session_id, c.call_seq)), Some((PARENT, 7)));
+        assert!(hub.session_facts().await.iter().all(|f| f.id == PARENT), "a child joins no workspace");
+        assert!(hub.read_only_reason(a).await.unwrap().contains("agent-1"));
+        assert!(hub.read_only_reason(PARENT).await.is_none());
+
+        // Children leave with their parent, both ways a parent can leave.
+        hub.archive_session(PARENT, false).await.unwrap();
+        assert!(hub.list_sessions().await.is_empty());
+        hub.delete_session(PARENT).await;
+        let g = hub.sessions.lock().await;
+        assert!(!g.contains_key(&a) && !g.contains_key(&b));
+    }
+
+    /// Port plan 4.2: a finished agent is continued on its own prompt and
+    /// its own conversation, under the same name.
+    #[tokio::test]
+    async fn a_finished_child_is_continued_from_its_log() {
+        use agents::subagent::ChildSessions as _;
+        const PARENT: u64 = 990_303;
+        let (hub, _rx) = hub();
+        let cap = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut bridge = child_bridge(hub.sessions.clone(), cap);
+        bridge.next_id = Arc::new(AtomicU64::new(990_330));
+        hub.sessions.lock().await.insert(PARENT, SessionLog::new(PARENT, "Parent"));
+        let (id, turn, _) = bridge.open(child_start(PARENT, Some("scout"), false)).await.unwrap();
+        bridge
+            .append(id, EventKind::AssistantMessage {
+                surface: SurfaceOp::Append,
+                content: "eleven crates".into(),
+                reasoning: None,
+                tool_calls: None,
+            })
+            .await;
+        bridge.finish(id, turn, "stop", 0).await;
+
+        assert_eq!(bridge.list(PARENT).await, [("scout".into(), "Count the crates".to_string())]);
+        let past = bridge.resume(PARENT, "scout", "And the tests?".into()).await.unwrap();
+        assert_eq!((past.session_id, past.system.as_str()), (id, "You are a delegated agent"));
+        assert!(past.turn_id > turn && !past.shared);
+        let last = past.messages.last().unwrap();
+        assert!(serde_json::to_string(last).unwrap().contains("And the tests?"));
+        assert!(serde_json::to_string(&past.messages).unwrap().contains("eleven crates"));
+        assert!(bridge.resume(PARENT, "nobody", "hi".into()).await.is_err());
+        hub.delete_session(PARENT).await;
+    }
+
+    /// Port plan 4.4: the board lives in the root's log, an agent is judged
+    /// by its own, and a deleted task's id is not given again.
+    #[tokio::test]
+    async fn the_board_is_the_roots_and_evidence_is_the_agents() {
+        use agents::board::{create, update, Fields};
+        use agents::subagent::ChildSessions as _;
+        const PARENT: u64 = 990_304;
+        let (hub, _rx) = hub();
+        let cap = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut bridge = child_bridge(hub.sessions.clone(), cap);
+        bridge.next_id = Arc::new(AtomicU64::new(990_340));
+        hub.sessions.lock().await.insert(PARENT, SessionLog::new(PARENT, "Parent"));
+        let (child, ..) = bridge.open(child_start(PARENT, Some("scout"), false)).await.unwrap();
+        let named = |subject: &str| Fields {
+            subject: Some(subject.into()),
+            description: Some("d".into()),
+            ..Default::default()
+        };
+        for subject in ["a", "b"] {
+            let fields = named(subject);
+            bridge
+                .change_board(PARENT, "lead", None, Box::new(move |t, id, _| create(t, id, fields)))
+                .await
+                .unwrap();
+        }
+        let act = |id: u32, rev: u32, action: &'static str| -> agents::subagent::BoardChange {
+            Box::new(move |t, _, who| update(t, id, rev, action, Fields::default(), who))
+        };
+        bridge.change_board(PARENT, "scout", Some(1), act(1, 1, "claim")).await.unwrap();
+        bridge
+            .append(child, EventKind::ToolResult {
+                surface: SurfaceOp::Append,
+                call_seq: 0,
+                skill: "grep".into(),
+                tool_call_id: None,
+                ok: true,
+                summary: "found".into(),
+                trusted: true,
+                pruned: false,
+            })
+            .await;
+        let (done, _) =
+            bridge.change_board(PARENT, "scout", Some(1), act(1, 2, "complete")).await.unwrap();
+        assert!(!done.unverified, "its own log shows the work");
+        bridge.change_board(PARENT, "lead", Some(2), act(2, 1, "claim")).await.unwrap();
+        let (done, _) =
+            bridge.change_board(PARENT, "lead", Some(2), act(2, 2, "complete")).await.unwrap();
+        assert!(done.unverified, "the lead did nothing for this one");
+
+        let (_, left) =
+            bridge.change_board(PARENT, "lead", Some(2), act(2, 3, "delete")).await.unwrap();
+        assert_eq!(left.iter().map(|t| t.id).collect::<Vec<_>>(), [1]);
+        let fields = named("c");
+        let (c, _) = bridge
+            .change_board(PARENT, "lead", None, Box::new(move |t, id, _| create(t, id, fields)))
+            .await
+            .unwrap();
+        assert_eq!(c.id, 3);
+        hub.delete_session(PARENT).await;
+    }
+
+    /// D1: a notice starts a turn only in a session that ended its own turn
+    /// and has auto-continues left; a busy, stopped or spent one keeps it
+    /// waiting. Two notices at once start one turn.
+    #[tokio::test]
+    async fn a_notice_wakes_only_a_session_that_ended_its_own_turn() {
+        async fn wakes(finish: &str, prepare: impl AsyncFnOnce(&ChatHub)) -> bool {
+            let (hub, _rx) = hub();
+            let mut log = SessionLog::new(5, "s");
+            log.append(EventKind::TurnEnd { turn_id: 1, finish_reason: finish.into(), hops: 1 });
+            hub.sessions.lock().await.insert(5, log);
+            prepare(&hub).await;
+            let notice = Inbound::Inject {
+                content: "done".into(),
+                source: ContextSource::JobNotice,
+                wake: true,
+            };
+            hub.inbox.push(5, notice).await;
+            tokio::join!(hub.wake_if_idle(5), hub.wake_if_idle(5));
+            // Charged means started; with no model connected the turn
+            // itself gives its slot back at once.
+            let opened = hub.auto_cont.lock().await.get(&5).map(|s| s.opened).unwrap_or(0);
+            assert!(hub.inbox.has_wake(5).await, "the notice waits for the turn to read it");
+            opened == 1
+        }
+        assert!(wakes("done", async |_| {}).await);
+        assert!(!wakes("interrupted", async |_| {}).await);
+        assert!(
+            !wakes("done", async |hub| {
+                hub.active_turns.lock().await.insert(5, (1, CancellationToken::new()));
+            })
+            .await,
+            "a running turn reads it at its next step"
+        );
+        assert!(
+            !wakes("done", async |hub| {
+                let spent = verdict::Spent { opened: 0, stalled: verdict::MAX_STALLED_CONTINUES };
+                hub.auto_cont.lock().await.insert(5, spent);
+            })
+            .await
+        );
+        assert!(
+            !wakes("done", async |hub| {
+                hub.sessions.lock().await.get_mut(&5).unwrap().append(EventKind::SessionArchived);
+            })
+            .await
+        );
+    }
+
+    /// A forked child starts from the parent's completed turns, but not
+    /// from its reminders: a reload would fire each of them twice.
+    #[tokio::test]
+    async fn a_forked_child_inherits_the_turns_but_not_the_reminders() {
+        use agents::subagent::ChildSessions as _;
+        const PARENT: u64 = 990_302;
+        let (hub, _rx) = hub();
+        let cap = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mut bridge = child_bridge(hub.sessions.clone(), cap);
+        bridge.next_id = Arc::new(AtomicU64::new(990_320));
+        let mut parent = SessionLog::new(PARENT, "Parent");
+        let user = |text: &str| EventKind::UserMessage {
+            surface: SurfaceOp::Append,
+            content: text.into(),
+            images: Vec::new(),
+        };
+        parent.append(user("the earlier question"));
+        parent.append(EventKind::Schedule {
+            id: "r-1".into(),
+            op: "create".into(),
+            prompt: Some("remind me".into()),
+            rule: Some("at".into()),
+            fire_at: Some(4_000_000_000),
+            after_seconds: None,
+            every_seconds: None,
+            accepted_at: None,
+        });
+        parent.append(EventKind::TurnEnd { turn_id: 1, finish_reason: "stop".into(), hops: 1 });
+        parent.append(user("the turn still running"));
+        assert_eq!(sica_core::project::schedules(&parent.events).len(), 1);
+        hub.sessions.lock().await.insert(PARENT, parent);
+
+        let (id, ..) = bridge.open(child_start(PARENT, Some("scout"), true)).await.unwrap();
+        {
+            let g = hub.sessions.lock().await;
+            let text: String = g[&id].derive_messages().iter().map(|m| m.content.clone()).collect();
+            assert!(text.contains("the earlier question"));
+            assert!(!text.contains("still running"), "the in-flight turn does not cross");
+            assert!(sica_core::project::schedules(&g[&id].events).is_empty());
+        }
+        hub.delete_session(PARENT).await;
     }
 
     /// A long-term store of the test's own, so no run touches the real one.
@@ -7643,6 +8558,74 @@ BE A REVIEWER
         let (tx, rx) = mpsc::unbounded_channel();
         let hub = ChatHub::new(tx, Arc::new(SkillRegistry::new()), None);
         (hub, rx)
+    }
+
+    /// Port plan Wave 5: who a scheduled task waits for, what it opens, and
+    /// when it is paused instead.
+    #[tokio::test]
+    async fn a_scheduled_task_waits_its_turn_and_opens_its_session() {
+        use protocol::{TaskStatus, TaskTarget};
+        let (mut hub, _rx) = hub();
+        hub.tasks = Arc::new(agents::tasks::Store::at(scratch_store("deliver-tasks")));
+        let make = |target| agents::tasks::NewTask {
+            title: "Tickets".into(),
+            prompt: "Summarise them.".into(),
+            rrule: "DTSTART:20260105T090000Z\nRRULE:FREQ=DAILY".into(),
+            target,
+            cwd: std::env::temp_dir(),
+        };
+        let now = now_secs();
+        let later = now + 2 * 86_400;
+        let token = || (1, tokio_util::sync::CancellationToken::new());
+        let free = |hub: ChatHub| async move {
+            for _ in 0..200 {
+                if hub.active_turns.lock().await.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the slot was never given back");
+        };
+
+        // A new session waits for every other one.
+        let t = hub.tasks.create(make(TaskTarget::NewOnce { session_id: None }), now).unwrap();
+        hub.active_turns.lock().await.insert(55, token());
+        assert_eq!(hub.deliver_task(&t, later).await, Ok(false));
+        assert!(hub.tasks.get(t.id).unwrap().last.is_none(), "still due");
+        hub.active_turns.lock().await.clear();
+        assert_eq!(hub.deliver_task(&t, later).await, Ok(true));
+        // With no model connected the turn gives its slot straight back.
+        free(hub.clone()).await;
+        let t = hub.tasks.get(t.id).unwrap();
+        let own = t.target.session().expect("it keeps the session it opened");
+        assert_eq!(t.last.as_ref().unwrap().session_id, own);
+        assert_eq!(hub.sessions.lock().await[&own].title(), "Tickets");
+        assert!(t.next_at.unwrap() > later);
+        assert_eq!(hub.deliver_task(&t, later).await, Ok(false), "nothing is due any more");
+        assert!(hub.active_turns.lock().await.is_empty());
+
+        // The next one goes to the same session, and waits only for it.
+        let after = later + 86_400;
+        hub.active_turns.lock().await.insert(own, token());
+        assert_eq!(hub.deliver_task(&t, after).await, Ok(false));
+        hub.active_turns.lock().await.clear();
+        hub.active_turns.lock().await.insert(55, token());
+        assert_eq!(hub.deliver_task(&t, after).await, Ok(true));
+        hub.active_turns.lock().await.remove(&55);
+        free(hub.clone()).await;
+        assert_eq!(hub.tasks.get(t.id).unwrap().target.session(), Some(own));
+
+        // Archiving that session has to say so, and pauses the task.
+        let refused = hub.archive_session(own, false).await.unwrap_err();
+        assert!(refused.contains("1 scheduled task(s)"), "{refused}");
+        hub.archive_session(own, true).await.unwrap();
+        let t = hub.tasks.get(t.id).unwrap();
+        assert_eq!((t.status, t.next_at), (TaskStatus::Paused, None));
+        assert!(hub.deliver_task(&t, after).await.unwrap_err().contains("archived"));
+
+        // A session that is gone cannot be delivered to.
+        let t = hub.tasks.create(make(TaskTarget::ThisSession { session_id: 9999 }), now).unwrap();
+        assert!(hub.deliver_task(&t, later).await.unwrap_err().contains("no longer exists"));
     }
 
     /// Port plan 3.4: a session with a turn running is not archived behind

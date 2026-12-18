@@ -17,8 +17,18 @@ pub struct Settings {
     /// Conversation content size, 12..=17. Chrome type never follows it.
     #[serde(default = "default_content_px")]
     pub content_px:             u8,
-    /// Conversation display: `false` = Normal (every row), `true` = Compact
-    /// (closed turns fold their process rows behind one button).
+    /// Code blocks and command output, 9..=16 (dsh port plan 6.11).
+    #[serde(default = "default_code_px")]
+    pub code_px:                u8,
+    #[serde(default = "default_code_px")]
+    pub terminal_px:            u8,
+    /// How much of a turn's work the transcript shows (dsh port plan 6.4):
+    /// `compact | standard | detailed | verbose`. `None` in a file from
+    /// before the modes, which has only the switch below.
+    #[serde(default)]
+    pub work_details:           Option<String>,
+    /// The switch `work_details` replaced, still written so an older build
+    /// folds finished turns where this one does.
     #[serde(default)]
     pub transcript_compact:     bool,
     /// What plain Enter does while a turn runs: `queue | steer`.
@@ -96,6 +106,9 @@ impl Default for Settings {
             theme_dark:             true,
             theme_mode:             default_theme_mode(),
             content_px:             default_content_px(),
+            code_px:                default_code_px(),
+            terminal_px:            default_code_px(),
+            work_details:           None,
             transcript_compact:     false,
             busy_enter:             default_busy_enter(),
             reduce_motion:          false,
@@ -126,6 +139,10 @@ fn default_theme_mode() -> String {
 
 fn default_content_px() -> u8 {
     sica_core::theme::tokens::CONTENT_DEFAULT_PX
+}
+
+fn default_code_px() -> u8 {
+    sica_core::theme::tokens::CODE_DEFAULT_PX
 }
 
 fn default_busy_enter() -> String {

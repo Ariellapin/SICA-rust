@@ -16,6 +16,7 @@ mod agents;
 mod integrations;
 mod memory;
 mod skills;
+mod tasks;
 mod tickets;
 
 use egui::{Align, Align2, Layout, Rect, Rounding, Sense, Vec2};
@@ -29,13 +30,14 @@ use crate::ui::kit::{self, Elevation, Level, Weight};
 const NAV_W: f32 = 188.0;
 const PANEL_W: f32 = 800.0;
 
-const SECTIONS: [(SettingsTab, &str, Icon); 8] = [
+const SECTIONS: [(SettingsTab, &str, Icon); 9] = [
     (SettingsTab::General, "General", Icon::Gear),
     (SettingsTab::Models, "Models", Icon::Model),
     (SettingsTab::Skills, "Skills", Icon::Sparkle),
     (SettingsTab::Agents, "Agents", Icon::Think),
     (SettingsTab::Memory, "Memory", Icon::Memory),
     (SettingsTab::Integrations, "Integrations", Icon::Shield),
+    (SettingsTab::Tasks, "Scheduled tasks", Icon::Clock),
     (SettingsTab::Issues, "Issues", Icon::Warning),
     (SettingsTab::Diagnostics, "Diagnostics", Icon::Job),
 ];
@@ -124,6 +126,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
                                             SettingsTab::Agents => agents::draw(app, ui),
                                             SettingsTab::Memory => memory::draw(app, ui),
                                             SettingsTab::Integrations => integrations::draw(app, ui),
+                                            SettingsTab::Tasks => tasks::draw(app, ui),
                                             SettingsTab::Issues => tickets::draw(app, ui),
                                             SettingsTab::Diagnostics => diagnostics::draw(app, ui),
                                         });
@@ -278,9 +281,14 @@ pub fn row<R>(
 ) -> R {
     let t = kit::theme(ui);
     ui.add_space(16.0);
+    // The text gives way to a wide control, as wide as it was last frame:
+    // a row that overflows widens the whole panel.
+    let width_id = egui::Id::new(("settings_row", title));
+    let control_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(0.0);
     let out = ui
         .horizontal(|ui| {
-            let text_w = (ui.available_width() * 0.52).max(180.0);
+            let room = ui.available_width();
+            let text_w = (room * 0.52).min(room - control_w - 24.0).max(120.0);
             let inner = ui
                 .allocate_ui_with_layout(
                     Vec2::new(text_w, 0.0),
@@ -306,12 +314,69 @@ pub fn row<R>(
                 )
                 .response;
             let _ = inner;
-            ui.with_layout(Layout::right_to_left(Align::Center), control).inner
+            let slot = ui.with_layout(Layout::right_to_left(Align::Center), control);
+            let used = slot.response.rect.width();
+            if (used - control_w).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(width_id, used));
+                ui.ctx().request_repaint();
+            }
+            slot.inner
         })
         .inner;
     ui.add_space(12.0);
     kit::hairline(ui, Level::L2);
     out
+}
+
+/// Set `key = value` (TOML source) in a config file of shape `T`, keeping every other line — comments
+/// included — as the person wrote it. Creates the file when it is absent.
+pub fn set_toml_key<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut written = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        // From the first table on, a key belongs to that table.
+        if trimmed.starts_with('[') && !written {
+            out.push_str(&format!("{key} = {value}\n"));
+            written = true;
+        }
+        let is_key = trimmed
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if is_key && !written {
+            out.push_str(&format!("{key} = {value}"));
+            written = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !written {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    // A write that would leave the file unreadable is refused: the backend
+    // would fall back to the defaults and the switch would lie.
+    toml::from_str::<T>(&out).map_err(|e| format!("{} would not parse: {e}", path.display()))?;
+    sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Take `key` out of a config file, keeping every other line. A key that is
+/// not there is already what was asked for.
+pub fn remove_toml_key(path: &std::path::Path, key: &str) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(()) };
+    let is_key = |line: &str| {
+        line.trim_start().strip_prefix(key).is_some_and(|r| r.trim_start().starts_with('='))
+    };
+    let out: String =
+        text.lines().filter(|l| !is_key(l)).map(|l| format!("{l}\n")).collect();
+    toml::from_str::<toml::Table>(&out)
+        .map_err(|e| format!("{} would not parse: {e}", path.display()))?;
+    sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// A section title inside a content column.
@@ -328,16 +393,27 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option<usize> {
     let t = kit::theme(ui);
     let mut picked = None;
+    let font = kit::font(13.0, Weight::Medium);
+    let sizes: Vec<Vec2> = options
+        .iter()
+        .map(|label| {
+            let galley = ui
+                .fonts(|f| f.layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::WHITE));
+            galley.size() + Vec2::new(24.0, 14.0)
+        })
+        .collect();
+    let total = Vec2::new(
+        sizes.iter().map(|s| s.x).sum::<f32>()
+            + ui.spacing().item_spacing.x * options.len().saturating_sub(1) as f32,
+        sizes.iter().map(|s| s.y).fold(0.0, f32::max),
+    );
     // `ui.horizontal` inherits the parent's right-to-left preference, and the
     // control slot of a settings row *is* right-to-left — so the direction is
-    // stated explicitly here or the options render reversed.
-    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+    // stated explicitly here or the options render reversed. So is the size:
+    // left to itself the layout takes the height of the page it is on.
+    ui.allocate_ui_with_layout(total, Layout::left_to_right(Align::Center), |ui| {
         for (i, label) in options.iter().enumerate() {
-            let font = kit::font(13.0, Weight::Medium);
-            let galley =
-                ui.fonts(|f| f.layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::WHITE));
-            let (rect, resp) =
-                ui.allocate_exact_size(galley.size() + Vec2::new(24.0, 14.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(sizes[i], Sense::click());
             let active = i == selected;
             ui.painter().rect(
                 rect,
@@ -362,7 +438,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize) -> Option
                 rect.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                font,
+                font.clone(),
                 kit::col(if active {
                     t.alias.label[0]
                 } else {

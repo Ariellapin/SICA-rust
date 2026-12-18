@@ -110,6 +110,9 @@ async fn read_loop(r: tokio::io::ReadHalf<IpcStream>, bridge: Arc<UiBridge>) {
                                         events.len()
                                     )));
                                 }
+                                // Asked for every second while a job's row
+                                // is open; a line each would bury the log.
+                                Response::JobTail { .. } => {}
                                 Response::Tickets { tickets } => {
                                     bridge.send(UiEvent::Log(format!(
                                         "RSP#{} Tickets {{ {} }}",
@@ -195,6 +198,9 @@ async fn read_loop(r: tokio::io::ReadHalf<IpcStream>, bridge: Arc<UiBridge>) {
                                 }
                                 Response::Workspaces { rows, ungrouped } => {
                                     bridge.send(UiEvent::WorkspacesChanged { rows, ungrouped });
+                                }
+                                Response::JobTail { session_id, id, status, running, text } => {
+                                    bridge.send(UiEvent::JobTail { session_id, id, status, running, text });
                                 }
                                 Response::Tickets { tickets } => {
                                     bridge.send(UiEvent::Tickets { tickets });

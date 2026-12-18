@@ -572,7 +572,8 @@ pub struct RowOutput {
 /// `[16px leading] 6 [title 13] 8 [2×2 dot] 8 [summary, ellipsized] [suffix]`,
 /// h = `ROW_H + δ`. The leading box crossfades to a chevron on hover, which
 /// is how dsh tells you a row opens without spending a column on a caret.
-/// `running` paints the 2.6 s sweep glare over the row.
+/// `running` paints the 2.6 s sweep glare over the row. A suffix in the
+/// error colour is a verdict ("exit 1") and sits in a capsule.
 pub fn disclosure_row(
     ui: &mut Ui,
     leading: Leading,
@@ -635,6 +636,14 @@ pub fn disclosure_row(
     if let Some((text, color)) = suffix {
         let f = mono_font(11.0);
         let g = painter.layout_no_wrap(text.to_owned(), f, color);
+        if color == col(a.error) {
+            right -= 6.0;
+            let pill = Rect::from_center_size(
+                Pos2::new(right - g.size().x / 2.0, rect.center().y),
+                g.size() + Vec2::new(12.0, 4.0),
+            );
+            painter.rect_filled(pill, Rounding::same(RADIUS_PILL), cola(a.hover_danger));
+        }
         painter.galley(
             Pos2::new(right - g.size().x, rect.center().y - g.size().y / 2.0),
             g.clone(),
@@ -1207,7 +1216,7 @@ pub fn code_block(ui: &mut Ui, lang: &str, text: &str) {
                 .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(mono(text, 11.0, col(a.label[0])))
+                        egui::Label::new(mono(text, t.code_px as f32, col(a.label[0])))
                             .wrap(),
                     );
                 });
@@ -1257,7 +1266,7 @@ fn io_section(ui: &mut Ui, gutter: &str, text: &str, color: Color32, t: &Theme, 
             .max_height(150.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.add(egui::Label::new(mono(text, 11.0, color)).wrap());
+                ui.add(egui::Label::new(mono(text, t.code_px as f32, color)).wrap());
             });
     });
 }

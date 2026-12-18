@@ -33,12 +33,14 @@ pub fn shell_command(command: &str) -> Command {
     {
         let mut c = Command::new("cmd");
         c.raw_arg("/S /C").raw_arg(format!("\"{command}\""));
+        crate::env_guard::scrub(&mut c);
         c
     }
     #[cfg(not(windows))]
     {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", command]);
+        crate::env_guard::scrub(&mut c);
         c
     }
 }
@@ -62,6 +64,7 @@ pub fn pwsh_command(command: &str) -> (Command, &'static str) {
         None if must_open_the_script(command) => c.arg(command),
         None => c.arg(format!("{PWSH_UTF8_PREAMBLE}{command}")),
     };
+    crate::env_guard::scrub(&mut c);
     (c, exe)
 }
 

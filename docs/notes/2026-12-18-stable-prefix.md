@@ -4,12 +4,20 @@
 
 ## Problem
 
-Every turn rewrote bytes near the front of the history. The runtime
-context (cwd, OS, model, permission, plan state, time) was `Replace`d in
-place each turn, and plan mode changed a system-prompt section. A
-llama.cpp server reuses its KV cache only for the common prefix of two
-requests, so every turn re-processed the whole history and time to first
-token grew with the session.
+Every turn rewrote bytes the server had already read. The runtime context
+(cwd, OS, model, permission, plan state, time) was `Replace`d each turn,
+and plan mode changed a system-prompt section. A llama.cpp server reuses
+its KV cache only for the common prefix of two requests.
+
+This note first said that every turn therefore re-processed the whole
+history, and that time to first token grew with the session. Traced on a
+live server (see Measured), that was wrong. The positional bug described
+below moved the snapshot: its second replacement landed just before the
+newest question instead of at the front. So a session re-processed
+everything only in its first turns, while it was short, and after that
+only from the previous snapshot on: the previous turn, whatever its size.
+A plan-mode switch changed the system prompt, so it did cost the whole
+history (by construction; not measured).
 
 ## Decision
 
@@ -47,9 +55,23 @@ the invariant checks nothing, which is weaker but never wrong.
   other, so its compactions fall on different turns.
 - `token_usage` rows carry `ttft_ms` and `model_ms`; the snapshot
   normaliser masks both.
-- The TTFT before/after on a 30-turn session against a caching server is
-  still to measure. The Statistics table in the trajectory shows it per
-  turn.
+
+## Measured
+
+`live prefix` (crates/frontend/src/bin/live.rs) against llama.cpp b13385,
+Qwen4-35B-A3B Q4_K_M, one slot, 36,100 prompt tokens, each follow-up in a
+new clock minute:
+
+| | before (`1851786`) | after |
+| --- | --- | --- |
+| cold | 5.1-5.2 s | 5.2 s |
+| follow-up 1 | 5.1-5.4 s, whole history read again | 0.45 s |
+| later follow-ups | 0.55-0.68 s, 559 tokens read | 0.36-0.42 s, about 30 tokens read |
+
+Follow-up 1's miss is an artefact of seeding 200 turns behind one
+snapshot: a session that grew turn by turn pays it while it is still
+short. The lasting gain is the last row, and it scales with the size of
+the previous turn, which here was one short answer.
 
 ## Alternatives
 

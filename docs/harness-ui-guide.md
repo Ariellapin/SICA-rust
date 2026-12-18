@@ -1504,7 +1504,11 @@ ago`, all derived from the viewer's clock; no actions (the tools own
 mutation, and the catalogue is not a delivery receipt). The sidebar row
 carries a small clock glyph while `SessionMeta.scheduled` — it says the list
 is non-empty, not that a live runtime will deliver it. **Feedback thumbs**
-are on the turn tail (§3.5). **UNVERIFIED** on a delegate row (a report no
+are on the turn tail (§3.5). Since v34, tasks that no session owns have a page of
+their own, **Settings › Scheduled tasks** (`settings/tasks.rs`): one card per
+task with its rule in words, where it delivers, its next and last run, and
+Pause / Resume, Run now, Open session and a Delete that asks once more. Every
+button sends the revision the card was drawn from. **UNVERIFIED** on a delegate row (a report no
 successful tool call backed) is an amber `StateDot` with the summary
 "unverified — no successful tool call backed this report". **Subagent
 lineage** stays n/a: children are conversations inside the parent's turn,
@@ -2086,6 +2090,7 @@ Additive only; `#[serde(default)]` on every new field so old logs load.
 | `EventKind::WorkflowRun { run_id, call_seq, phase, member, member_id, state }` + `Event::WorkflowRunChanged` + `SessionDump.runs` | the workflow run body §6.11 | ✅ (v27) |
 | `UserImage += sha, bytes` | content-addressed attachments §5.3 | ✅ (v28) |
 | `Request::SetWorkingDir { path }` · `Request::RateMessage { session_id, seq, rating, note }` · `Event::SchedulesChanged { session_id, rows }` (`ScheduleDump`) · `SessionDump.schedules` · `SessionMeta.scheduled` · `MessageDump.feedback` · `JobDump.started_at` · `TurnUsage.last_seq` · `LlmOptions.retry_always` | live default folder §7.2, thumbs §3.5, the schedule catalogue and alarm §6.10, job durations §6.9, the Models card's retry toggle | ✅ (v29) |
+| `Request::JobTail` · `ListScheduledTasks` · `ScheduledTaskAction { id, rev, action }` · `Event::ScheduledTasksChanged` · `RateMessage += category` | live job output §3.4, Settings › Scheduled tasks §6.10, feedback categories §3.5 | ✅ (v34) |
 
 `forward_event` keeps `LogLine.level` (no wire change). `PROTOCOL_VERSION`
 is **22** (v17 batch → v18 prompt editing → v19 queue verbs → v20 trajectory
@@ -2174,6 +2179,28 @@ and an explicit rect cannot be pushed down by whatever ran above it.
   inspector and `--invariants` are the sica-rust windows into a run.
 - **Sidebar collapse choreography** (freeze-fade-slide) — nice, later. The
   turn rail landed with UI-9 (§3.6).
+
+---
+
+## 13a. Review rules
+
+Taken from dsh's design review cases (port plan Wave 6). They describe bugs an
+egui app has too.
+
+- Review the whole screen, not the widget. Legal tokens do not excuse bad
+  alignment.
+- Gaps inside a group are smaller than gaps between groups; a heading sits
+  closer to its own content than to the section above.
+- Revealing a row's hover actions must not move its title. Reserve the slot.
+- Design the state combinations: selected beside a hovered neighbour, selected
+  and disabled, expanded with a menu open.
+- Radius by role, then size: 8 for compact controls, 12 for standard controls,
+  16 for grouped content and code, 20 for cards and bubbles, 28 for the
+  composer and dialogs. Inner radius = outer radius − inset.
+- Widget state is keyed by what it identifies, never by an index, and survives
+  a session switch.
+- Hold a transient state for a minimum time so it does not flicker.
+- Per-frame work must not grow with the whole transcript.
 
 ---
 

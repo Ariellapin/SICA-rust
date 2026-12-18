@@ -329,14 +329,18 @@ async fn run_scenario(exe: &Path, dir: &Path, bless: bool) -> Result<()> {
         return Ok(());
     }
 
-    let (want, _) = sica_core::snapshot::normalize(&recording, "");
+    // Without the prompt's own size, so an edited tool description needs no
+    // `--bless`.
+    let discount = |log: &str| sica_core::snapshot::discount_prompt(log, llm::tokenize::approx_tokens);
+    let (want, _) = sica_core::snapshot::normalize(&discount(&recording), "");
     // Two paths, because a run's state is split between them: the agent
     // acts on `work`, and its sessions and spill files live under the
     // scratch root. Both carry this run's pid.
-    let (got, _) = sica_core::snapshot::normalize_paths(&produced, &[
+    let (got, _) = sica_core::snapshot::normalize_paths(&discount(&produced), &[
         (work.display().to_string().as_str(), "{{cwd}}"),
         (scratch.display().to_string().as_str(), "{{root}}"),
     ]);
+    let got = sica_core::snapshot::forgive_rounding(&want, &got);
     let d = sica_core::snapshot::diff(&want, &got);
     if !d.is_empty() {
         let shown: Vec<String> = d.iter().take(8).cloned().collect();

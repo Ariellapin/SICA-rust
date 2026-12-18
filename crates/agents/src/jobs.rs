@@ -41,11 +41,13 @@ use tracing::{info, warn};
 use crate::skill::{Skill, SkillContext, SkillOutcome};
 
 /// Jobs one session may have at once. A model that starts an eleventh has
-/// almost certainly lost track of the ten already running.
+/// almost certainly lost track of the ten already running. The default of
+/// `limits::jobs_per_session`.
 pub const MAX_JOBS_PER_SESSION: usize = 10;
 
 /// Output retained per job. Older bytes are dropped from the front; a read
-/// that lost some says so rather than silently skipping it.
+/// that lost some says so rather than silently skipping it. The default of
+/// `limits::job_window_kib`.
 pub const OUTPUT_CAP: usize = 256 * 1024;
 
 /// Most output handed back in one `job-output` call. The rest stays for
@@ -137,8 +139,9 @@ impl Job {
     fn append(&mut self, chunk: &[u8]) {
         self.produced += chunk.len() as u64;
         self.buf.extend_from_slice(chunk);
-        if self.buf.len() > OUTPUT_CAP {
-            let excess = self.buf.len() - OUTPUT_CAP;
+        let cap = crate::limits::get().job_window();
+        if self.buf.len() > cap {
+            let excess = self.buf.len() - cap;
             let dropped: Vec<u8> = self.buf.drain(..excess).collect();
             self.spill_bytes(&dropped);
         }
@@ -320,10 +323,11 @@ impl JobRegistry {
             .get(&session_id)
             .map(|v| v.iter().filter(|j| j.status.is_running()).count())
             .unwrap_or(0);
-        if running >= MAX_JOBS_PER_SESSION {
+        let limit = crate::limits::get().jobs_per_session as usize;
+        if running >= limit {
             return Err(format!(
                 "this session already has {running} background job(s) running \
-                 (limit {MAX_JOBS_PER_SESSION}) — read or kill one first"
+                 (limit {limit}) — read or kill one first"
             ));
         }
         Ok(())
@@ -492,6 +496,15 @@ impl JobRegistry {
             }
         }
         Some(read)
+    }
+
+    /// The last `max` bytes a job printed and how it stands, for a person
+    /// watching. Nothing is marked read, so the model misses none of it.
+    pub fn tail(&self, session_id: u64, id: &str, max: usize) -> Option<(String, JobStatus)> {
+        let g = self.by_session.lock().expect("jobs mutex");
+        let job = g.get(&session_id)?.iter().find(|j| j.id == id)?;
+        let from = job.buf.len().saturating_sub(max);
+        Some((String::from_utf8_lossy(&job.buf[from..]).into_owned(), job.status.clone()))
     }
 
     /// Wait for a job to settle, for `limit`, or for the person to speak,
@@ -666,13 +679,15 @@ impl Skill for JobOutput {
             match spill {
                 Some(path) => out.push_str(&format!(
                     "[{lost} byte(s) of earlier output scrolled out of the \
-                     {OUTPUT_CAP}-byte window — they are saved in {}; read-file it \
+                     {}-byte window — they are saved in {}; read-file it \
                      if you need them]\n",
+                    crate::limits::get().job_window(),
                     path.display()
                 )),
                 None => out.push_str(&format!(
                     "[{lost} byte(s) of earlier output were dropped — the job \
-                     out-ran the {OUTPUT_CAP}-byte retention window]\n"
+                     out-ran the {}-byte retention window]\n",
+                    crate::limits::get().job_window()
                 )),
             }
         }
@@ -873,6 +888,19 @@ mod tests {
         job.append(b"c");
         let (text, lost, _) = job.take_unread();
         assert_eq!((text.as_str(), lost), ("c", 0));
+    }
+
+    #[tokio::test]
+    async fn watching_a_job_takes_nothing_from_the_model() {
+        let reg = Arc::new(JobRegistry::new());
+        let id = reg.start_shell(1, "cli", "echo hello", shell("echo hello")).unwrap();
+        wait_until_done(&reg, 1, &id).await;
+        let (text, status) = reg.tail(1, &id, 1024).unwrap();
+        assert!(text.contains("hello"), "{text}");
+        assert!(!status.is_running());
+        assert!(reg.tail(1, &id, 3).unwrap().0.len() <= 3);
+        assert!(reg.read(1, &id).unwrap().0.contains("hello"), "the model still reads it");
+        assert!(reg.tail(2, &id, 1024).is_none(), "another session's job");
     }
 
     #[test]

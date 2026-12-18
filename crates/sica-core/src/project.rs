@@ -474,6 +474,64 @@ impl ScheduleRecord {
     }
 }
 
+/// Where a shared task stands (dsh port plan 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Deleted,
+}
+
+impl TaskStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "pending",
+            TaskStatus::InProgress => "in_progress",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Deleted => "deleted",
+        }
+    }
+}
+
+/// One task on the board a session shares with its agents.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TeamTask {
+    pub id:           u32,
+    /// Grows with every change; a change names the one it was based on.
+    pub revision:     u32,
+    pub subject:      String,
+    pub description:  String,
+    pub status:       TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner:        Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by:   Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scopes: Vec<String>,
+    /// Unix milliseconds of the claim it is being worked under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at:   Option<i64>,
+    /// Completed by an agent that ran no tool successfully since claiming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified:   bool,
+}
+
+/// The board as it stands, by id, and the id the next task takes. Deleted
+/// tasks are left out, but their ids are never given again.
+pub fn team_tasks(events: &[SessionEvent]) -> (Vec<TeamTask>, u32) {
+    let mut by_id = std::collections::BTreeMap::new();
+    for ev in events {
+        if let EventKind::TeamTask { task, .. } = &ev.kind {
+            by_id.insert(task.id, task);
+        }
+    }
+    let next = by_id.keys().next_back().map_or(1, |id| id + 1);
+    let live = by_id.into_values().filter(|t| t.status != TaskStatus::Deleted).cloned().collect();
+    (live, next)
+}
+
 /// Rebuild the active reminders in `events`.
 ///
 /// The fold is strict about what it accepts, the way dsh's decoder is: a
@@ -583,7 +641,7 @@ pub fn latest_session_memory(events: &[SessionEvent]) -> Option<SessionMemory> {
 pub fn feedback(events: &[SessionEvent]) -> std::collections::HashMap<u64, (i8, Option<String>)> {
     let mut out = std::collections::HashMap::new();
     for ev in events {
-        if let EventKind::MessageFeedback { seq_ref, rating, note } = &ev.kind {
+        if let EventKind::MessageFeedback { seq_ref, rating, note, .. } = &ev.kind {
             if *rating == 0 {
                 out.remove(seq_ref);
             } else {
@@ -663,10 +721,10 @@ mod schedule_tests {
     #[test]
     fn feedback_latest_wins_and_zero_clears() {
         let events = vec![
-            ev(1, EventKind::MessageFeedback { seq_ref: 4, rating: 1, note: None }),
-            ev(2, EventKind::MessageFeedback { seq_ref: 4, rating: -1, note: Some("wrong".into()) }),
-            ev(3, EventKind::MessageFeedback { seq_ref: 9, rating: 1, note: None }),
-            ev(4, EventKind::MessageFeedback { seq_ref: 9, rating: 0, note: None }),
+            ev(1, EventKind::MessageFeedback { seq_ref: 4, rating: 1, category: None, note: None }),
+            ev(2, EventKind::MessageFeedback { seq_ref: 4, rating: -1, category: None, note: Some("wrong".into()) }),
+            ev(3, EventKind::MessageFeedback { seq_ref: 9, rating: 1, category: None, note: None }),
+            ev(4, EventKind::MessageFeedback { seq_ref: 9, rating: 0, category: None, note: None }),
         ];
         let f = feedback(&events);
         assert_eq!(f.get(&4).map(|(r, _)| *r), Some(-1));

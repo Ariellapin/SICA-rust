@@ -112,6 +112,157 @@ pub trait RunNotifier: Send + Sync {
     fn edge(&self, session_id: u64, edge: RunEdge);
 }
 
+/// A delegated conversation about to start (dsh port plan 4.1).
+pub struct ChildStart {
+    pub parent:   u64,
+    /// Seq of the parent's `ToolCall`, so its row can be found again.
+    pub call_seq: u64,
+    /// What the caller asked it to be called; `None` takes the first free
+    /// `agent-N`.
+    pub name:     Option<String>,
+    /// The bare task, for the title.
+    pub task:     String,
+    /// The task as the child reads it.
+    pub message:  String,
+    pub system:   String,
+    /// The child starts from the parent's completed turns.
+    pub inherits: bool,
+    /// `system` is the parent's own prompt (port plan 4.3).
+    pub shared:   bool,
+}
+
+/// Where a child's conversation is recorded. Implemented by the backend,
+/// which owns the session logs — the split [`RunNotifier`] makes.
+#[async_trait::async_trait]
+pub trait ChildSessions: Send + Sync {
+    /// Create the child's session and open its turn. `Err` is for the
+    /// model: a name already taken. Returns `(session_id, turn_id, name)`.
+    async fn open(&self, start: ChildStart) -> Result<(u64, u64, String), String>;
+    /// Append one row; returns its seq.
+    async fn append(&self, session_id: u64, kind: sica_core::event::EventKind) -> Option<u64>;
+    /// Close the child's turn.
+    async fn finish(&self, session_id: u64, turn_id: u64, reason: &str, hops: u8);
+    /// Open another turn on the parent's agent called `name`, with
+    /// `message` as its task (port plan 4.2).
+    async fn resume(&self, parent: u64, name: &str, message: String) -> Result<Resumed, String>;
+    /// The parent's agents, oldest first: `(name, description)`.
+    async fn list(&self, parent: u64) -> Vec<(String, String)>;
+    /// An agent nobody was waiting for has ended. `notice` goes to the
+    /// parent; with `wake`, a parent that ended its turn meanwhile starts
+    /// another to read it.
+    async fn settled(&self, parent: u64, name: &str, notice: String, wake: bool);
+    /// Who is running.
+    fn crew(&self) -> Arc<crate::crew::Crew>;
+    /// The tasks `root` shares with its agents (port plan 4.4).
+    async fn board(&self, root: u64) -> Vec<sica_core::project::TeamTask>;
+    /// Change that board: `change` sees the tasks, the next free id and who
+    /// is asking, and what it returns is stored before anyone else looks.
+    /// `about` is the task the change is to. Returns it and the board after.
+    async fn change_board(
+        &self,
+        root: u64,
+        agent: &str,
+        about: Option<u32>,
+        change: BoardChange,
+    ) -> Result<(sica_core::project::TeamTask, Vec<sica_core::project::TeamTask>), String>;
+}
+
+pub type BoardChange = Box<
+    dyn FnOnce(
+            &[sica_core::project::TeamTask],
+            u32,
+            &crate::board::Caller,
+        ) -> Result<sica_core::project::TeamTask, String>
+        + Send,
+>;
+
+/// A past child conversation, opened again.
+pub struct Resumed {
+    pub session_id: u64,
+    pub turn_id:    u64,
+    /// The system prompt it has run on from the start.
+    pub system:     String,
+    /// Everything said so far, the new message last.
+    pub messages:   Vec<ChatMessage>,
+    /// It runs on its parent's prompt (port plan 4.3).
+    pub shared:     bool,
+}
+
+/// One child's open log. Dropped without [`end`](Self::end) — the skill
+/// timed out, or the turn was torn down around it — it closes the turn as
+/// interrupted, so a log never claims a child is still running.
+pub struct ChildLog {
+    sink:       Arc<dyn ChildSessions>,
+    session_id: u64,
+    turn_id:    u64,
+    pub name:   String,
+    /// Its place among the running agents, given up once its turn is
+    /// closed in the log.
+    seat:       std::sync::Mutex<Option<crate::crew::Seat>>,
+    ended:      std::sync::atomic::AtomicBool,
+}
+
+impl ChildLog {
+    pub async fn open(
+        sink: Arc<dyn ChildSessions>,
+        start: ChildStart,
+        seat: crate::crew::Seat,
+    ) -> Result<Arc<Self>, String> {
+        let (session_id, turn_id, name) = sink.open(start).await?;
+        Ok(Self::seated(sink, session_id, turn_id, name, seat))
+    }
+
+    /// The log of a child whose turn is already open.
+    pub fn seated(
+        sink: Arc<dyn ChildSessions>,
+        session_id: u64,
+        turn_id: u64,
+        name: String,
+        seat: crate::crew::Seat,
+    ) -> Arc<Self> {
+        seat.assign(&name, session_id);
+        let seat = std::sync::Mutex::new(Some(seat));
+        Arc::new(Self { sink, session_id, turn_id, name, seat, ended: false.into() })
+    }
+
+    /// Messages sent to this agent since its last step. `finishing` also
+    /// closes it to new ones when there are none.
+    pub fn messages(&self, finishing: bool) -> Vec<String> {
+        match self.seat.lock().expect("seat mutex").as_ref() {
+            Some(seat) if finishing => seat.take_or_close(),
+            Some(seat) => seat.take(),
+            None => Vec::new(),
+        }
+    }
+
+    pub async fn append(&self, kind: sica_core::event::EventKind) -> u64 {
+        self.sink.append(self.session_id, kind).await.unwrap_or(0)
+    }
+
+    pub async fn end(&self, reason: &str, hops: u8) {
+        if !self.ended.swap(true, Ordering::Relaxed) {
+            self.sink.finish(self.session_id, self.turn_id, reason, hops).await;
+            self.seat.lock().expect("seat mutex").take();
+        }
+    }
+}
+
+impl Drop for ChildLog {
+    fn drop(&mut self) {
+        if *self.ended.get_mut() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (sink, session, turn) = (self.sink.clone(), self.session_id, self.turn_id);
+            let seat = self.seat.get_mut().ok().and_then(Option::take);
+            rt.spawn(async move {
+                sink.finish(session, turn, "interrupted", 0).await;
+                drop(seat);
+            });
+        }
+    }
+}
+
 /// Run ids are per process and monotonic, and **shared by every kind of
 /// orchestrator**: a `workflow` and an `agent-team` in one session must not
 /// be able to mint the same id, or their rows would fold into one tree.
@@ -158,6 +309,10 @@ pub struct ToolSubAgent {
     /// turn is excluded by construction, so a fork never inherits a
     /// half-written exchange.
     pub fork_seed:     Option<Arc<Vec<ChatMessage>>>,
+    /// The system prompt the parent's requests carry, when a fork can run
+    /// on it unchanged (port plan 4.3). `None` under native tool calling:
+    /// a child speaks the text protocol, which that prompt does not teach.
+    pub fork_system:   Option<Arc<str>>,
     /// Where the durable rows of an orchestrated run go (UI guide §6.11).
     /// `None` outside a live session, which is also where there is no log to
     /// write them to. Inherited by `child()` so a nested orchestrator would
@@ -186,6 +341,16 @@ pub struct ToolSubAgent {
     /// from any policy is refused outright instead of reaching the broker.
     /// Deterministic denial for unattended runs; inherited by children.
     pub ask_denied:    bool,
+    /// Records delegated conversations as sessions of their own. `None`
+    /// outside a live session, where a child leaves no log.
+    pub children:      Option<Arc<dyn ChildSessions>>,
+    /// Set on the sub-agent a delegated conversation runs with: the runner
+    /// writes that conversation here. Never inherited by `child()` — a
+    /// nested call's own work is not a row of this conversation.
+    pub child_log:     Option<Arc<ChildLog>>,
+    /// Name of the delegated agent this call is made by, however deep.
+    /// `None` is the session's own agent.
+    pub agent:         Option<Arc<str>>,
 }
 
 impl ToolSubAgent {
@@ -204,12 +369,22 @@ impl ToolSubAgent {
             session_id:   None,
             plan_active:  false,
             fork_seed:    None,
+            fork_system:  None,
             runs:         None,
             cwd:          None,
             log_seq:      None,
             run_seq:      None,
             ask_denied:   false,
+            children:     None,
+            child_log:    None,
+            agent:        None,
         }
+    }
+
+    /// Attach the recorder that gives delegated children their own session.
+    pub fn with_children(mut self, children: Arc<dyn ChildSessions>) -> Self {
+        self.children = Some(children);
+        self
     }
 
     /// Approval policy `never` (guide §10.2): every `Ask` becomes a denial.
@@ -344,6 +519,7 @@ impl ToolSubAgent {
             session_id:   self.session_id,
             plan_active:  self.plan_active,
             fork_seed:    self.fork_seed.clone(),
+            fork_system:  self.fork_system.clone(),
             runs:         self.runs.clone(),
             cwd:          self.cwd.clone(),
             // A nested call is a live event only — it never reaches the
@@ -354,6 +530,9 @@ impl ToolSubAgent {
             // has no row of its own to hang under.
             run_seq:      self.log_seq,
             ask_denied:   self.ask_denied,
+            children:     self.children.clone(),
+            child_log:    None,
+            agent:        self.agent.clone(),
         }
     }
 
@@ -553,7 +732,7 @@ impl ToolSubAgent {
         // row shows this; `summary` is what went into the context.
         let output = ui_output(&outcome.summary);
 
-        // `read-file` is never summarised. The model reads a file to have
+        // `read-file` is never summarised (`Skill::verbatim`). The model reads a file to have
         // its text; handed ten lines about an 8 KB instructions file it
         // asked again, then for line ranges, then through `Get-Content` —
         // six of a turn's twelve hops, in `sessions/123` and again in
@@ -564,7 +743,7 @@ impl ToolSubAgent {
             && !self.cancelled()
             && !expectation.trim().is_empty()
             && outcome.summary.len() > SUMMARIZE_THRESHOLD
-            && skill.name() != crate::builtins::READ_FILE_NAME
+            && !skill.verbatim()
         {
             if let Some(client) = &self.summarizer {
                 let focused = match &self.cancel {
@@ -840,7 +1019,7 @@ impl ToolSubAgent {
         if !outcome.ok
             || self.cancelled()
             || skill_name == crate::builtins::READ_FILE_NAME
-            || outcome.summary.len() <= crate::spill::SPILL_THRESHOLD
+            || outcome.summary.len() <= crate::limits::get().spill()
         {
             return None;
         }

@@ -312,6 +312,20 @@ the header. A `Replace` span now removes the slice of
 the view between its two ends when both are in view, which a chained
 compaction needs; see
 [notes/2026-12-18-stable-prefix.md](notes/2026-12-18-stable-prefix.md).
+`ArchiveSession` gains `stop`, and `UnarchiveSession` /
+`ListArchivedSessions` undo and list archives. A delegated agent has a
+session of its own (port plan 4.1): `EventKind::DelegatedFrom { parent,
+name, call_seq }` in its log, `SessionMeta.child_of` on the wire, and
+`Event::ChildSessionChanged` when it starts or ends. `SendUserMessage` to
+one is refused, and `InterruptTurn` on one stops that agent.
+`TurnSource::Wake` marks a turn that background work started.
+`EventKind::TeamTask` rows are the shared task board (4.4). `RateMessage`
+gains `category`, and a poor rating that says something files a ticket (7.4).
+`JobTail { session_id, id }` answers with the end of a job's output without
+marking it read. Scheduled tasks (Wave 5) are `ListScheduledTasks`,
+`ScheduledTaskAction { id, rev, action }` and `Event::ScheduledTasksChanged`;
+`ScheduledTask` is also the type on disk, so a change to it is a change to
+`scheduled-tasks.json`.
 The tool-call dialects on branch `read-file-returns-the-file` also claimed
 v34; whichever merges second renumbers.
 
@@ -344,9 +358,12 @@ v34; whichever merges second renumbers.
 | `evals/*.toml` | `agents::model_eval` | One prompt suite per file; `default.toml` seeded once at BE start, user-owned after. Read per run, so edits need no restart. |
 | `evals/reports/<suite>-<ts>.{md,json}` | `agents::model_eval` | Report + machine-readable baseline the next run of that suite diffs against. `.gitignore`d. |
 | `.sica/hooks.json` (under the **working** directory) | `backend::hooks` | User hooks (guide §13.1), in Claude Code's own schema so an existing file can be copied across. Read once at BE start — a hooks file that could change under a running turn would make two calls in one turn answer to different rules. Absent by default; malformed is a `LogLine`, never fatal. `PreToolUse`/`PostToolUse` ride the tool pipeline as `HooksPolicy`; `UserPromptSubmit`/`SessionStart` are dispatched from `chat.rs`; `SessionEnd` (with a `reason`: `idle` or `archived`) from `investigate.rs`, whether or not investigations are on. A hook that fails to spawn, times out, or writes non-JSON **abstains** — the operator's script being broken must not become a permission decision. |
-| `sica-settings/mcp/*.toml` | `agents::mcp` | One MCP server per file (`command`, `args`, `env`, `cwd`, `enabled`); the stem is the server name. Started at BE start over stdio, tools only, each bridged as a skill named `mcp__<server>__<tool>` whose JSON Schema goes into the `tools` array verbatim. A server that will not start is a `LogLine` and the agent comes up without it. |
+| `sica-settings/mcp/*.toml` | `agents::mcp` | One MCP server per file (`command`, `args`, `env`, `cwd`, `enabled`, `tool_loading`: `eager` or `on-demand`, which lists the tools by name and loads a schema when asked); the stem is the server name. Started at BE start over stdio, tools only, each bridged as a skill named `mcp__<server>__<tool>` whose JSON Schema goes into the `tools` array verbatim. A server that will not start is a `LogLine` and the agent comes up without it. |
 | `sica-settings/workspaces.json` | `backend::workspaces` | The workspace registry (v26): `{ version, order, rows }`, one row per registered directory with its title and the manual order of its sessions. Written whole through `atomic_write` on every mutation. Missing on a fresh install and bootstrapped from session headers; a corrupt one is moved aside and rebuilt, a newer `version` is refused and left alone. |
 | `sica-settings/.env` | `sica_core::creds` | Optional `KEY=value` file backing `${VAR}` references in the provider TOMLs and `web.toml`. Read on every resolution, so a rotated key needs no restart. Deliberately *not* the working directory's `.env` — that file arrives with `git clone`. `.gitignore` it. |
+| `sica-settings/harness.toml` | `agents::limits` | Optional: `tool_hops` (12), `command_seconds` (30), `command_output_kib` (32), `jobs_per_session` (10), `job_window_kib` (256), `agents_running` (2), `spill_kib` (48), `prune_kib` (8). Edited in Settings › Skills › Harness. Read once at BE start, because tool descriptions quote some of them. A bad value is a `LogLine` and that limit's default. |
+| `sica-settings/shell.toml` | `agents::env_guard` | Optional: `scrub_env` (true) withholds variables that look like secrets from commands, jobs and hooks; `allow_env` names the ones to pass on. Read per command. Malformed means everything is withheld. |
+| `sica-settings/scheduled-tasks.json` | `agents::tasks` | The scheduled tasks (Wave 5): `{ version, next_id, tasks }`, written whole on every change. Delivered whether or not `skills/scheduled-tasks.md` offers the tools. A document that cannot be read is left alone and the tasks are off until someone looks. |
 | `sica-settings/web.toml` | `agents::web` | `provider` (`brave` \| `exa` \| `tavily`) + `api_key` for `web-search` (a literal, or `"${BRAVE_API_KEY}"` to name an environment variable). Absent by default; the tool still registers and its failure text says exactly which file to write, because a tool that disappears when unconfigured teaches the model the capability does not exist. `.gitignore` it — it holds a key. |
 | `snapshots/<scenario>/` | `frontend::bin::replay` | Recorded-session evals (guide §14.1): `session.jsonl` (the recording, which is *also* the replay script), optional `scenario.toml`, `replay.override.json`, `workspace/` and `workspace.expected/`. Source, not churn. |
 

@@ -21,7 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use sica_core::retain::{utf8_head, utf8_tail};
 use sica_core::retain::{head_tail, notice};
 
-/// Outputs longer than this (in bytes) are spilled.
+/// Outputs longer than this (in bytes) are spilled. The default of
+/// `limits::spill_kib`.
 pub const SPILL_THRESHOLD: usize = 48 * 1024;
 /// Bytes of the original kept at the front of the digest.
 pub const HEAD_BYTES: usize = 2560;

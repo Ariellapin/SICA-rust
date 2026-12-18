@@ -18,8 +18,6 @@ use tokio::process::Command;
 use crate::shell::{self, Shell};
 use crate::skill::{Concurrency, Skill, SkillContext, SkillOutcome};
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OUTPUT: usize = 32 * 1024;
 const MAX_FILE: u64 = 1024 * 1024;
 /// `glob` returns at most this many paths (newest first).
 const MAX_GLOB: usize = 100;
@@ -354,7 +352,10 @@ pub struct RunCli(pub Option<Arc<crate::jobs::JobRegistry>>);
 #[async_trait]
 impl Skill for RunCli {
     fn name(&self) -> &str { RUN_CLI_NAME }
-    fn description(&self) -> &str { RUN_CLI_DESCRIPTION }
+    fn description(&self) -> &str {
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| crate::limits::quoted(RUN_CLI_DESCRIPTION))
+    }
     fn positional_args(&self) -> Vec<String> { vec!["command".into()] }
     fn optional_args(&self) -> Vec<String> {
         vec!["cwd".into(), "background".into(), "timeout_secs".into()]
@@ -480,7 +481,7 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
     };
     match asked {
         Some(secs) if secs > 0 => Duration::from_secs(secs).min(skill_timeout),
-        _ => CLI_TIMEOUT,
+        _ => crate::limits::get().command_wait().min(skill_timeout),
     }
 }
 
@@ -617,6 +618,7 @@ async fn run_shell(
                 shell::silent_exit_hint(run.shell, run.command, code.unwrap_or(-1), &stderr)
                     .map(str::to_string)
             })
+            .or_else(|| crate::env_guard::hint(&format!("{}\n{stdout}\n{stderr}", run.command)))
         })
         .flatten();
     // Over the cap the stream is kept whole on disk (guide §6.9) and the
@@ -642,7 +644,10 @@ pub struct RunPwsh(pub Option<Arc<crate::jobs::JobRegistry>>);
 #[async_trait]
 impl Skill for RunPwsh {
     fn name(&self) -> &str { RUN_PWSH_NAME }
-    fn description(&self) -> &str { RUN_PWSH_DESCRIPTION }
+    fn description(&self) -> &str {
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| crate::limits::quoted(RUN_PWSH_DESCRIPTION))
+    }
     fn positional_args(&self) -> Vec<String> { vec!["command".into()] }
     fn optional_args(&self) -> Vec<String> {
         vec!["cwd".into(), "background".into(), "timeout_secs".into()]
@@ -694,6 +699,7 @@ impl ReadFile {
 #[async_trait]
 impl Skill for ReadFile {
     fn name(&self) -> &str { READ_FILE_NAME }
+    fn verbatim(&self) -> bool { true }
     fn description(&self) -> &str { READ_FILE_DESCRIPTION }
     fn positional_args(&self) -> Vec<String> { vec!["path".into()] }
     fn optional_args(&self) -> Vec<String> { vec!["start".into(), "end".into(), "full".into()] }
@@ -1779,18 +1785,19 @@ fn names_skill_docs(pattern: &str) -> bool {
 /// Cap one output stream at `limit` bytes, keeping the head. The omission
 /// notice uses the shared `retain` wording so the model reads the same
 /// sentence here as on a spill digest or a pruned result.
-/// Cap one shell stream at [`MAX_OUTPUT`]. In a session the full stream is
+/// Cap one shell stream at `limits::command_output`. In a session the full stream is
 /// spilled first, so the marker names a file to `read-file`; outside one
 /// (tests, the catalogue probe) it is plain truncation.
 fn cap_stream(s: &mut String, stream: &str, exe: &str, ctx: &SkillContext) {
-    if s.len() <= MAX_OUTPUT {
+    let cap = crate::limits::get().command_output();
+    if s.len() <= cap {
         return;
     }
     if let Some(label) = ctx.sub.spill_label.as_deref() {
         let skill = format!("{exe}-{stream}");
         let id = ctx.sub.parent_id.unwrap_or(0);
         if let Ok(path) = crate::spill::write(&sica_core::paths::spill_dir(), label, &skill, id, s) {
-            let window = sica_core::retain::head_only(s, MAX_OUTPUT);
+            let window = sica_core::retain::head_only(s, cap);
             let marker = sica_core::retain::notice(
                 window.omitted,
                 &format!(
@@ -1804,7 +1811,7 @@ fn cap_stream(s: &mut String, stream: &str, exe: &str, ctx: &SkillContext) {
             return;
         }
     }
-    truncate(s, MAX_OUTPUT);
+    truncate(s, cap);
 }
 
 fn truncate(s: &mut String, limit: usize) {

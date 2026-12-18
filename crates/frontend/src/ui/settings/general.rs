@@ -5,9 +5,10 @@
 
 use egui::{Align2, Rect, Rounding, Sense, Vec2};
 
-use sica_core::theme::tokens::{CONTENT_MAX_PX, CONTENT_MIN_PX};
+use sica_core::theme::tokens::{CODE_MAX_PX, CODE_MIN_PX, CONTENT_MAX_PX, CONTENT_MIN_PX};
 
 use crate::app::{App, BusyEnter, ThemeMode};
+use crate::ui::chat::WorkDetails;
 use crate::ui::icons::{self, Icon};
 use crate::ui::kit::{self, Level, Weight};
 
@@ -57,23 +58,28 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     row(
         ui,
         "Font size",
-        "Only affects conversation content",
+        "Conversation text. Ctrl + and Ctrl - move all three sizes, Ctrl 0 resets them",
         |ui| {
-            if let Some(v) = stepper(app, ui) {
-                app.content_px = v;
-                dirty = true;
-            }
+            dirty |= stepper(ui, "text", &mut app.content_px, CONTENT_MIN_PX..=CONTENT_MAX_PX);
         },
     );
+    row(ui, "Code font size", "Code blocks, diffs and file contents", |ui| {
+        dirty |= stepper(ui, "code", &mut app.code_px, CODE_MIN_PX..=CODE_MAX_PX);
+    });
+    row(ui, "Terminal font size", "Commands and what they printed", |ui| {
+        dirty |= stepper(ui, "terminal", &mut app.terminal_px, CODE_MIN_PX..=CODE_MAX_PX);
+    });
 
     row(
         ui,
-        "Conversation display",
-        "Controls process content in completed turns",
+        "Work details",
+        "Compact folds the steps of every turn behind a header, Standard once the turn \
+         is done, Detailed shows each step, Verbose also opens them. Replies and failed \
+         turns always stay visible.",
         |ui| {
-            let sel = usize::from(app.transcript_compact);
-            if let Some(i) = segmented(ui, &["Normal", "Compact"], sel) {
-                app.transcript_compact = i == 1;
+            let sel = WorkDetails::ALL.iter().position(|m| *m == app.work_details).unwrap_or(2);
+            if let Some(i) = segmented(ui, &WorkDetails::LABELS, sel) {
+                app.work_details = WorkDetails::ALL[i];
                 dirty = true;
             }
         },
@@ -257,14 +263,16 @@ fn working_dir_row(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> boo
 fn appearance_cubes(app: &App, ui: &mut egui::Ui) -> Option<ThemeMode> {
     let t = app.theme;
     let mut picked = None;
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    let cube = Vec2::new(96.0, 64.0);
+    let total = Vec2::new(cube.x * 3.0 + ui.spacing().item_spacing.x * 2.0, cube.y);
+    ui.allocate_ui_with_layout(total, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         for (mode, label, icon) in [
             (ThemeMode::Light, "Light", Icon::Sun),
             (ThemeMode::Dark, "Dark", Icon::Moon),
             (ThemeMode::System, "System", Icon::Monitor),
         ] {
             let active = app.theme_mode == mode;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 64.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(cube, Sense::click());
             ui.painter().rect(
                 rect,
                 Rounding::same(20.0),
@@ -308,10 +316,16 @@ fn appearance_cubes(app: &App, ui: &mut egui::Ui) -> Option<ThemeMode> {
     picked
 }
 
-/// h=36 r=18 pill with −/+ either side of the current value.
-fn stepper(app: &App, ui: &mut egui::Ui) -> Option<u8> {
-    let t = app.theme;
-    let mut out = None;
+/// h=36 r=18 pill with −/+ either side of the current value. `true` when a
+/// click changed it.
+fn stepper(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+) -> bool {
+    let t = kit::theme(ui);
+    let before = *value;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(112.0, 36.0), Sense::hover());
     ui.painter().rect(
         rect,
@@ -327,8 +341,8 @@ fn stepper(app: &App, ui: &mut egui::Ui) -> Option<u8> {
         egui::pos2(rect.max.x - 18.0, rect.center().y),
         Vec2::splat(28.0),
     );
-    let m = ui.interact(minus, ui.id().with("font_minus"), Sense::click());
-    let p = ui.interact(plus, ui.id().with("font_plus"), Sense::click());
+    let m = ui.interact(minus, ui.id().with(("font_minus", id)), Sense::click());
+    let p = ui.interact(plus, ui.id().with(("font_plus", id)), Sense::click());
     for (r, hovered) in [(minus, m.hovered()), (plus, p.hovered())] {
         if hovered {
             ui.painter()
@@ -352,15 +366,15 @@ fn stepper(app: &App, ui: &mut egui::Ui) -> Option<u8> {
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        format!("{}", app.content_px),
+        format!("{before}"),
         kit::font(14.0, Weight::Medium),
         kit::col(t.alias.label[0]),
     );
-    if m.clicked() && app.content_px > CONTENT_MIN_PX {
-        out = Some(app.content_px - 1);
+    if m.clicked() && before > *range.start() {
+        *value -= 1;
     }
-    if p.clicked() && app.content_px < CONTENT_MAX_PX {
-        out = Some(app.content_px + 1);
+    if p.clicked() && before < *range.end() {
+        *value += 1;
     }
-    out
+    *value != before
 }

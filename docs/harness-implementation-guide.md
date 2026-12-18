@@ -1648,9 +1648,9 @@ agent; complete/blocked also accept the current automatic round;
 skills can start one) with `backend::jobs_bridge` as the notifier. Output is a
 256 KiB window; since Wave 10 the bytes that scroll out of it are appended to
 `spill/<session>/job-<id>.txt` and `job-output` names the file, so nothing a
-job printed is lost. An idle session is **deliberately not woken** by a
-completion: the notice waits in the inbox for the next turn (a build finishing
-is not, by itself, a reason to spend a turn). `JobDump.started_at` (v29) feeds
+job printed is lost. An idle session is woken only for work the model itself
+left running (since 2026-12-18, see below); the notice of a job the person
+stopped waits in the inbox for the next turn. `JobDump.started_at` (v29) feeds
 the popover's duration column.
 
 **Mechanism.** `ctx.jobs.start()` gives work a stable `<kind>-N` id visible
@@ -1679,7 +1679,8 @@ call that outlives its timeout becomes a job instead of being killed
 (dsh's `promoteOnTimeout`), a completion notice carries up to 2 KiB of
 output inline, `job-output` can `wait=true`, a job the model killed is not
 announced and one the person stopped reads `stopped by the user`. An idle
-session is still not woken (plan decision D1).
+session is woken when work its model left running ends (plan decision D1,
+[note](notes/2026-12-18-waking-an-idle-session.md)).
 
 ### 12.5 `dsh-workflow`, `dsh-workflow-worker-thread`, `dsh-tool-workflow` — **done** (Wave 8)
 

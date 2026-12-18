@@ -26,14 +26,16 @@ use sica_core::creds;
 use sica_core::paths::{skills_dir, workspace_root};
 
 use crate::app::App;
+use crate::ui::icons::Icon;
 use crate::ui::kit::{self, Level, Weight};
 
-use super::{open_path, row, section};
+use super::{open_path, row, section, set_toml_key};
 
 pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     mcp_servers(app, ui);
     hooks(app, ui);
     web_search(app, ui);
+    commands(app, ui);
     optional_skills(app, ui);
     ui.add_space(24.0);
 }
@@ -65,6 +67,8 @@ struct McpRow {
     tools:   usize,
     /// The file could not be parsed; the reason is the card's whole story.
     error:   Option<String>,
+    /// Its file, parsed.
+    config:  Option<agents::mcp::ServerConfig>,
     /// What the backend said about this server at startup — the `Failed`
     /// reason (§7.2), kept from the WARN log line that named it.
     note:    Option<String>,
@@ -90,7 +94,7 @@ fn mcp_rows(app: &App) -> Vec<McpRow> {
             .slash
             .entries
             .iter()
-            .filter(|e| e.name.starts_with(&prefix))
+            .filter(|e| e.name.starts_with(&prefix) && !e.name.ends_with("__load_tools"))
             .count();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         // The newest backend warning that names this server — the reason
@@ -109,6 +113,7 @@ fn mcp_rows(app: &App) -> Vec<McpRow> {
                 enabled: cfg.enabled,
                 tools,
                 error: None,
+                config: Some(cfg),
                 note,
             }),
             Err(e) => out.push(McpRow {
@@ -118,6 +123,7 @@ fn mcp_rows(app: &App) -> Vec<McpRow> {
                 enabled: false,
                 tools,
                 error: Some(e.to_string()),
+                config: None,
                 note,
             }),
         }
@@ -149,7 +155,8 @@ fn mcp_servers(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
-    let mut toggled: Option<(PathBuf, bool)> = None;
+    let mut change: Option<(PathBuf, &str, String)> = None;
+    let mut test = None;
     for r in &rows {
         let detail = match &r.error {
             Some(e) => format!("unreadable — {e}"),
@@ -165,6 +172,15 @@ fn mcp_servers(app: &mut App, ui: &mut egui::Ui) {
                 None => format!("{} · no tools registered — see the log for why", r.command),
             },
         };
+        let probe = app.mcp_probes.get(&r.name);
+        let detail = match probe {
+            None => detail,
+            Some(None) => format!("{detail}\nTesting…"),
+            Some(Some(Err(e))) => format!("{detail}\nTest failed: {}", kit::one_line(e, 200)),
+            Some(Some(Ok(names))) => {
+                format!("{detail}\nTest passed: {} tools — {}", names.len(), kit::one_line(&names.join(", "), 200))
+            }
+        };
         let mut enabled = r.enabled;
         let path = r.path.clone();
         let broken = r.error.is_some();
@@ -173,12 +189,36 @@ fn mcp_servers(app: &mut App, ui: &mut egui::Ui) {
                 let _ = open_path(&path);
             }
             if !broken && ui.checkbox(&mut enabled, "").changed() {
-                toggled = Some((path.clone(), enabled));
+                change = Some((path.clone(), "enabled", enabled.to_string()));
+            }
+            let Some(config) = &r.config else { return };
+            let idle = !matches!(probe, Some(None));
+            if kit::button_enabled(ui, "Test", kit::Variant::Ghost, kit::Size::Sm, idle)
+                .on_hover_text("Start it, list its tools and stop it")
+                .clicked()
+            {
+                test = Some((r.name.clone(), config.clone()));
+            }
+            let on_demand = config.tool_loading == agents::mcp::ToolLoading::OnDemand;
+            if kit::pill(ui, "On demand", on_demand)
+                .on_hover_text(
+                    "List its tools by name only and let the model read the details when it needs \
+                     them. For a server with many tools.",
+                )
+                .clicked()
+            {
+                let to = if on_demand { "full" } else { "on-demand" };
+                change = Some((path.clone(), "tool_loading", format!("{to:?}")));
             }
         });
     }
-    if let Some((path, enabled)) = toggled {
-        match set_toml_enabled(&path, enabled) {
+    if let Some((name, config)) = test {
+        app.mcp_probes.insert(name.clone(), None);
+        app.send(crate::supervisor::UiCommand::ProbeMcp { name, config });
+    }
+    import_servers(app, ui, &dir);
+    if let Some((path, key, value)) = change {
+        match set_toml_key::<agents::mcp::ServerConfig>(&path, key, &value) {
             // The file is the source of truth, so the toggle rewrites it
             // rather than keeping a second copy of the answer in the UI.
             Ok(()) => app.show_toast(
@@ -197,28 +237,82 @@ fn mcp_servers(app: &mut App, ui: &mut egui::Ui) {
     kit::hairline(ui, Level::L1);
 }
 
-/// Flip `enabled` in a server's TOML, preserving everything else in it.
-///
-/// The rewrite is line-based on purpose: re-serialising the parsed struct
-/// would drop the user's comments and their key order, and this file is
-/// hand-written.
-fn set_toml_enabled(path: &Path, enabled: bool) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut written = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("enabled") && line.contains('=') {
-            out.push_str(&format!("enabled = {enabled}"));
-            written = true;
-        } else {
-            out.push_str(line);
+/// Offer the servers Claude Code and Codex already have (port plan 7.3).
+/// Their files are read only once the person asks, and the dialog names
+/// every command that would run.
+fn import_servers(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
+    type Found = Option<Vec<agents::mcp_import::Candidate>>;
+    let id = egui::Id::new("mcp_import");
+    row(
+        ui,
+        "Import servers",
+        "Copy the MCP servers set up for Claude Code or Codex. Names, commands and arguments are \
+         copied; keys and other variables are not.",
+        |ui| {
+            if kit::button(ui, "Import…", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                let found: Found = Some(agents::mcp_import::scan(dir));
+                ui.ctx().data_mut(|d| d.insert_temp(id, found));
+            }
+        },
+    );
+    let Some(found) = ui.ctx().data(|d| d.get_temp::<Found>(id)).flatten() else { return };
+    let t = app.theme;
+    let usable: Vec<_> = found.iter().filter(|c| c.problem.is_none()).collect();
+    let mut go = false;
+    let mut cancel = false;
+    let out = kit::modal(ui.ctx(), id.with("modal"), "Import MCP servers", 620.0, true, |ui| {
+        let note = |ui: &mut egui::Ui, text: &str| {
+            let text = kit::txt(text, 12.0, Weight::Regular, kit::col(t.alias.label[2]));
+            ui.add(egui::Label::new(text).wrap());
+        };
+        match usable.len() {
+            0 if found.is_empty() => note(ui, "Neither Claude Code nor Codex has an MCP server set up."),
+            0 => note(ui, "None of these can be imported."),
+            _ => note(ui, "These commands will run every time the backend starts:"),
         }
-        out.push('\n');
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for c in &found {
+                ui.add_space(6.0);
+                kit::label(
+                    ui,
+                    kit::txt(
+                        format!("{} · {}", c.name, c.from),
+                        13.0,
+                        Weight::Medium,
+                        kit::col(t.alias.label[0]),
+                    ),
+                );
+                match &c.problem {
+                    Some(p) => note(ui, &format!("Skipped: it {p}.")),
+                    None => {
+                        let line = kit::mono(c.command_line(), 12.0, kit::col(t.alias.label[1]));
+                        ui.add(egui::Label::new(line).wrap());
+                        if !c.env.is_empty() {
+                            note(ui, &format!("Needs values you fill in: {}", c.env.join(", ")));
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = format!("Import {}", usable.len());
+            go = !usable.is_empty()
+                && kit::button(ui, &label, kit::Variant::Primary, kit::Size::Md).clicked();
+            cancel = kit::button(ui, "Cancel", kit::Variant::Ghost, kit::Size::Md).clicked();
+        });
+    });
+    if go {
+        let failed: Vec<String> = usable.iter().filter_map(|c| c.write(dir).err()).collect();
+        if failed.is_empty() {
+            app.show_toast(Icon::Check, "Imported — restart the backend to start them", 3500);
+        } else {
+            app.show_toast(Icon::Warning, failed.join("; "), 6000);
+        }
     }
-    if !written {
-        out.push_str(&format!("enabled = {enabled}\n"));
+    if go || cancel || out.dismissed {
+        ui.ctx().data_mut(|d| d.insert_temp::<Found>(id, None));
     }
-    sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +361,74 @@ fn hooks(app: &mut App, ui: &mut egui::Ui) {
 // ---------------------------------------------------------------------------
 
 const PROVIDERS: [&str; 3] = ["brave", "exa", "tavily"];
+
+/// What the commands the agent runs may see of the environment (port plan
+/// 7.2). Read per command, so nothing here waits for a restart.
+fn commands(app: &mut App, ui: &mut egui::Ui) {
+    use agents::env_guard::{withheld, ShellConfig};
+    section(ui, "Commands");
+    let path = ShellConfig::path();
+    let (cfg, problem) = ShellConfig::load();
+    let mut change: Option<(&str, String)> = None;
+
+    let hidden = withheld();
+    let detail = match (&problem, hidden.is_empty()) {
+        (Some(p), _) => p.clone(),
+        (None, false) => format!(
+            "Commands run without variables whose name contains KEY, PASSWORD, SECRET or TOKEN. \
+             Hidden now: {}",
+            hidden.join(", ")
+        ),
+        (None, true) => "Commands run without variables whose name contains KEY, PASSWORD, \
+                         SECRET or TOKEN. None is hidden now."
+            .into(),
+    };
+    let mut on = cfg.scrub_env;
+    row(ui, "Hide secrets from commands", &detail, |ui| {
+        if ui.checkbox(&mut on, "").changed() {
+            change = Some(("scrub_env", on.to_string()));
+        }
+    });
+
+    let draft_id = ui.id().with("allow_env_draft");
+    let stored = cfg.allow_env.join(", ");
+    let mut draft: String =
+        ui.ctx().data(|d| d.get_temp(draft_id)).unwrap_or_else(|| stored.clone());
+    row(
+        ui,
+        "Allowed anyway",
+        "Variable names commands may still see, separated by commas, such as GH_TOKEN.",
+        |ui| {
+            let save = kit::button_enabled(
+                ui,
+                "Save",
+                kit::Variant::Outline,
+                kit::Size::Sm,
+                draft != stored,
+            );
+            if save.clicked() {
+                let names: Vec<&str> =
+                    draft.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+                change = Some(("allow_env", format!("{names:?}")));
+            }
+            let field = egui::TextEdit::singleline(&mut draft).hint_text("none").desired_width(200.0);
+            if ui.add(field).changed() {
+                ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft.clone()));
+            }
+        },
+    );
+    if let Some((key, value)) = change {
+        match set_toml_key::<ShellConfig>(&path, key, &value) {
+            Ok(()) => {
+                ui.ctx().data_mut(|d| d.remove::<String>(draft_id));
+                app.show_toast(crate::ui::icons::Icon::Check, "Saved — applies from the next command", 2500);
+            }
+            Err(e) => app.show_toast(crate::ui::icons::Icon::Warning, e, 6000),
+        }
+    }
+    ui.add_space(10.0);
+    kit::hairline(ui, Level::L1);
+}
 
 fn web_search(app: &mut App, ui: &mut egui::Ui) {
     let t = app.theme;
@@ -368,7 +530,7 @@ fn web_search(app: &mut App, ui: &mut egui::Ui) {
 /// request. `memory` is the other way round — seeded on, because remembering
 /// is the point — but the switch is the same: the presence of the file, and
 /// turning it off renames rather than deletes.
-const OPTIONAL: [(&str, &str); 5] = [
+const OPTIONAL: [(&str, &str); 7] = [
     (
         "workflow",
         "Model-written orchestration scripts (harness §12.5). One call can \
@@ -381,11 +543,24 @@ const OPTIONAL: [(&str, &str); 5] = [
          call is several full conversations.",
     ),
     (
+        "team-tasks",
+        "A task board shared with the agents a session starts: task-create / \
+         -list / -get / -update. Four catalogue entries on every request \
+         while on; worth it when several agents split one job.",
+    ),
+    (
         "schedule",
         "Reminders that return as follow-up messages (harness §12.8): \
          schedule-create / -list / -delete. Three catalogue entries cost \
          every request ~250 tokens while on; reminders already in a log \
          are delivered either way.",
+    ),
+    (
+        "scheduled-tasks",
+        "Tasks that send a message on a schedule, to this session or a new \
+         one, and survive restarts: scheduled-task-create / -list / -edit. \
+         Three catalogue entries on every request while on; tasks that exist \
+         run either way, and Settings › Scheduled tasks lists them.",
     ),
     (
         "apply-patch",
@@ -529,7 +704,7 @@ enabled = true
 ";
         std::fs::write(&path, original).unwrap();
 
-        set_toml_enabled(&path, false).unwrap();
+        set_toml_key::<agents::mcp::ServerConfig>(&path, "enabled", "false").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my notes"), "a comment was lost: {text}");
         assert!(text.contains("args = [\"-y\", \"pkg\"]"));
@@ -537,7 +712,7 @@ enabled = true
         assert_eq!(text.matches("enabled").count(), 1, "no duplicate key");
 
         // And back, which is what the checkbox does.
-        set_toml_enabled(&path, true).unwrap();
+        set_toml_key::<agents::mcp::ServerConfig>(&path, "enabled", "true").unwrap();
         let cfg: agents::mcp::ServerConfig =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(cfg.enabled);
@@ -553,10 +728,19 @@ enabled = true
         let path = dir.join("fs.toml");
         std::fs::write(&path, "command = \"npx\"
 ").unwrap();
-        set_toml_enabled(&path, false).unwrap();
+        set_toml_key::<agents::mcp::ServerConfig>(&path, "enabled", "false").unwrap();
         let cfg: agents::mcp::ServerConfig =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(!cfg.enabled);
+
+        // Above the first table: at the end of the file it would be a
+        // variable of the server's.
+        std::fs::write(&path, "command = \"npx\"\n[env]\nA = \"1\"\n").unwrap();
+        set_toml_key::<agents::mcp::ServerConfig>(&path, "enabled", "false").unwrap();
+        let cfg: agents::mcp::ServerConfig =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.env.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -138,6 +138,13 @@ pub trait Skill: Send + Sync {
         true
     }
 
+    /// Whether the model gets this skill's result as it is, however long. A
+    /// long result is otherwise condensed to what the call said it expected,
+    /// which is no use for text that was asked for in order to be read.
+    fn verbatim(&self) -> bool {
+        false
+    }
+
     /// Scheduling class of one call (native multi-call batches only).
     /// Default `Exclusive`. `read-file` is `Parallel`; the shells are
     /// `Parallel` only for read-only commands (same predicate the

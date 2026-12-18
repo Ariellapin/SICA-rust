@@ -46,6 +46,22 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, disabled: bool) {
         return;
     }
 
+    // An agent's own conversation is a record, not a place to type: the
+    // backend would refuse the message (port plan 4.1).
+    if let Some(child) = app.child_of(app.chat.session_id).cloned() {
+        ui.horizontal(|ui| {
+            kit::footnote(ui, &format!("Agent “{}” — its conversation, read-only", child.name));
+            if kit::button(ui, "Open parent", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                app.switch_session(child.session_id);
+            }
+            let running = app.chat.running_sessions.contains(&app.chat.session_id);
+            if running && kit::button(ui, "Stop", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                app.interrupt_agent();
+            }
+        });
+        return;
+    }
+
     super::dock::draw(app, ui);
     continue_chip(app, ui, disabled);
     card(app, ui, disabled);
@@ -1187,12 +1203,17 @@ fn human_bytes(n: usize) -> String {
 /// its file if a session directory was deleted by hand, and the row then
 /// shows its alt state instead of taking the app down.
 fn read_attachment(mime: &str, sha: &str) -> Option<Vec<u8>> {
+    std::fs::read(attachment_file(mime, sha)?).ok()
+}
+
+/// The file those bytes are in.
+pub(super) fn attachment_file(mime: &str, sha: &str) -> Option<std::path::PathBuf> {
     let ext = protocol::UserImage { mime: mime.to_string(), ..Default::default() }.extension();
     let name = format!("{sha}.{ext}");
     for entry in std::fs::read_dir(sica_core::paths::sessions_dir()).ok()?.flatten() {
         let candidate = entry.path().join("attachments").join(&name);
         if candidate.is_file() {
-            return std::fs::read(candidate).ok();
+            return Some(candidate);
         }
     }
     None

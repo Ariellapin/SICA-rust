@@ -72,6 +72,66 @@ pub fn normalize_paths(jsonl: &str, paths: &[(&str, &str)]) -> (String, Sidecar)
     (out, sidecar)
 }
 
+/// Take the system prompt's own size out of every `token_usage` count (dsh
+/// port plan 8.1), so that editing a tool description or a prompt section
+/// does not change what a recording asserts. What is left is the history the
+/// harness assembled, which is what a scenario is about.
+///
+/// Each log names its own prompt in its envelopes, so a recording made
+/// before an edit and a run made after it come out the same.
+/// `count` prices a text as the run did.
+pub fn discount_prompt(jsonl: &str, count: impl Fn(&str) -> u32) -> String {
+    let mut base = 0u64;
+    let mut out = String::with_capacity(jsonl.len());
+    for line in jsonl.lines() {
+        let mut event = serde_json::from_str::<Value>(line).ok();
+        let obj = event.as_mut().and_then(Value::as_object_mut);
+        let used = match obj {
+            Some(obj) => match obj.get("type").and_then(Value::as_str) {
+                Some("request_envelope") => {
+                    base = u64::from(count(&take_string(obj, "system")));
+                    None
+                }
+                Some("token_usage") => obj.get("used").and_then(Value::as_u64).map(|used| {
+                    obj.insert("used".into(), Value::from(used.saturating_sub(base)));
+                }),
+                _ => None,
+            },
+            None => None,
+        };
+        match (used, event) {
+            (Some(()), Some(v)) => out.push_str(&v.to_string()),
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `actual` with each `token_usage` count that is one off from the line in
+/// its place in `expected` set to that line's. The estimate rounds up, so
+/// what [`discount_prompt`] leaves can differ by one for the same history.
+pub fn forgive_rounding(expected: &str, actual: &str) -> String {
+    let used = |line: &str| -> Option<(Value, u64)> {
+        let v: Value = serde_json::from_str(line).ok()?;
+        let used = (v.get("type")? == "token_usage").then(|| v.get("used")?.as_u64())??;
+        Some((v, used))
+    };
+    let mut want = expected.lines();
+    let mut out = String::with_capacity(actual.len());
+    for line in actual.lines() {
+        match (want.next().and_then(used), used(line)) {
+            (Some((_, w)), Some((mut v, got))) if w.abs_diff(got) == 1 => {
+                v["used"] = Value::from(w);
+                out.push_str(&v.to_string());
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Replace `cwd` with `{{cwd}}` throughout, and nothing else.
 ///
 /// What `--bless` writes: a recording has to stay *deserialisable* (the
@@ -376,6 +436,33 @@ pub fn diff(expected: &str, actual: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_longer_prompt_does_not_change_what_a_count_asserts() {
+        let log = |system: &str, history: usize| {
+            format!(
+                "{{\"type\":\"request_envelope\",\"system\":\"{system}\"}}\n\
+                 {{\"type\":\"token_usage\",\"used\":{}}}\n",
+                system.len() + history
+            )
+        };
+        let left = |jsonl: String| {
+            let out = discount_prompt(&jsonl, |s| s.len() as u32);
+            let last: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            last["used"].as_u64().unwrap()
+        };
+        assert_eq!(left(log("short", 40)), left(log("a longer system prompt", 40)));
+        assert_ne!(left(log("short", 40)), left(log("short", 41)), "history still counts");
+    }
+
+    #[test]
+    fn only_a_rounding_step_is_forgiven() {
+        let row = |used: u64| format!("{{\"type\":\"token_usage\",\"used\":{used}}}\n");
+        assert!(diff(&row(10), &forgive_rounding(&row(10), &row(11))).is_empty());
+        assert_eq!(diff(&row(10), &forgive_rounding(&row(10), &row(12))).len(), 1);
+        let other = "{\"type\":\"turn_end\",\"used\":11}\n";
+        assert_eq!(forgive_rounding(&row(10), other), other);
+    }
 
     #[test]
     fn timestamps_and_session_identity_are_tokenised() {

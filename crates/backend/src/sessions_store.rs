@@ -126,6 +126,7 @@ impl SessionLog {
                             | EventKind::JobStarted { .. }
                             | EventKind::JobFinished { .. }
                             | EventKind::Forked { .. }
+                            | EventKind::DelegatedFrom { .. }
                     )
                 })
                 .cloned(),
@@ -208,6 +209,17 @@ impl SessionLog {
                 _ => None,
             })
             .unwrap_or(0)
+    }
+
+    /// Who delegated this session, for a child (port plan 4.1):
+    /// `(parent, name, call_seq)`.
+    pub fn delegated_from(&self) -> Option<(u64, &str, u64)> {
+        self.events.iter().find_map(|e| match &e.kind {
+            EventKind::DelegatedFrom { parent, name, call_seq } => {
+                Some((*parent, name.as_str(), *call_seq))
+            }
+            _ => None,
+        })
     }
 
     /// Archived sessions stay on disk and stay loadable; they simply leave

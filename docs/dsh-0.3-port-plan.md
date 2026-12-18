@@ -410,7 +410,11 @@ policies treat it as a write to every path it names. Differences from
 dsh: problems are reported all at once, not first-only; added lines take
 the line endings of the lines they replace (a mixed file stays mixed); an
 `@@` anchor that is not found is ignored rather than failing the hunk.
-`evals/apply-patch.toml` holds three cases for D4.
+`evals/apply-patch.toml` holds three cases for D4. Run on 2026-12-18 against
+Qwen4-35B-A3B Q4_K_M (`live patch`, five runs a case): add-file 5/5,
+several-files 5/5, update-hunk 3/5. Both misses read the file first instead
+of patching, so every patch it did write was well formed. It stays opt-in:
+the update case is the common one, and this is one model.
 
 ## Wave 2 — a stable prefix and a model that keeps its place (M × 3, S × 6)
 
@@ -453,9 +457,12 @@ from the newest one still in view, when that one is older than
 `prompt::CLOCK_REFRESH_MS`, or when none is in view; `build_history`
 re-appends one after a compaction folded it. The plan line left the
 snapshot (2.3). `chat::each_request_begins_with_the_previous_one` pins the
-property: three turns, each request's messages a prefix of the next. The
-TTFT measurement needs a live llama.cpp server and is still to do; the
-Statistics table (6.3's first half) shows `FIRST TOKEN` per turn for it.
+property: three turns, each request's messages a prefix of the next. Measured
+on a live llama.cpp server with `live prefix`: a follow-up on a 36,000-token
+conversation reads about 30 new tokens instead of 559 (0.4 s to the first
+token against 0.6 s). The premise above, that every turn discarded the
+whole cache, was wrong; the note has the trace. The
+Statistics table (6.3's first half) shows `FIRST TOKEN` per turn.
 Shipping this exposed a bug that was already there: a chained compaction
 names a span from the previous summary (a high seq) into the tail that
 summary kept (lower seqs), and `derive_surface` read the span as a seq
@@ -584,8 +591,16 @@ the 95 % ceiling. The summariser's cap grows by
 whose tokens are not below the folded span's fails the compaction
 (`compact::shrinks`), with a WARN and an incident, and the trimmer takes
 over. `CompactPolicy::handoff` (Settings › LLM, "Handoff sum") sends dsh's
-handoff directive instead of the eight sections. The A/B itself needs a
-live model and has not been run.
+handoff directive instead of the eight sections.
+
+**Judged (2026-12-18): a tie, so the eight sections stay the default.**
+`live compact` plants 16 facts in the first 60% of a 130-turn session,
+folds it three times with 130 turns of new work before each later fold, and
+looks for every fact in each summary (Qwen4-35B-A3B Q4_K_M, four runs per
+style). Both styles kept 16 of 16 in every fold; sizes and times were
+close. Two limits: the facts are one plain sentence each, easier to keep
+than something said in passing, and it is one model. A4 was conditional on
+the headings winning, so it is not built.
 
 ### 2.7 A malformed call is resampled once before the model is corrected — S/M
 
@@ -820,6 +835,32 @@ UI: child rows nested under the parent; the run tree links to the child's
 transcript. Protocol: `SessionMeta.parent`. This also unblocks replay for
 delegated conversations, since the child now has a log (§14.1's limit).
 
+**Shipped (2026-12-18)** for `subagent` and `subagent-fork`. The runner
+writes the conversation through `ToolSubAgent::child_log`
+(`agents::subagent::ChildSessions`, implemented by `chat::ChildBridge`).
+Where it differs from the text above:
+
+- The parent link is a row, `EventKind::DelegatedFrom { parent, name,
+  call_seq }`, not a header field, so it also says which call started the
+  child. On the wire it is `SessionMeta.child_of`.
+- A child reports through `Event::ChildSessionChanged`, not
+  `TurnStarted` / `TurnFinished`: the frontend applies those to the request
+  on screen, which is the parent's.
+- A forked child inherits the completed turns but not the parent's
+  reminders or goal; a reload would have fired each reminder twice.
+- A child is read-only until 4.2 (`ChatHub::read_only_reason`); forking it
+  gives a session the operator can continue. It is archived and deleted
+  with its parent.
+- `agent-team`, `ralph` and `workflow` members still leave no log.
+- The log stores tool results in the main loop's form, not the runner's
+  `Tool result for …` wording, so a child's log is not byte for byte what
+  the child read.
+
+`live delegate` runs a real one. Its first run found that Qwen4-35B copies
+the angle brackets of the contract's `<skill-name>` placeholder
+(`<grep> '…' > …</grep>`), which nothing parsed or flagged: the child's
+first call became its report. `parse_tool_call` now reads that form.
+
 ### 4.2 Continue and message — M
 
 `send-message({agent, message})` returns only `message delivered to agent
@@ -845,6 +886,28 @@ operator's Stop on the child session is enough.
 
 Cap resident children at 2, not dsh's 8.
 
+**Shipped (2026-12-18).** `agents::crew::Crew` knows who is running;
+`ChildSessions` gained `resume`, `list` and `settled`. Both tools and the
+`background=true` argument are always in the catalogue, at about 132 prompt
+tokens together with the sentence above. Where it differs from dsh:
+
+- Only the root sends messages. A child's answer already reaches the root,
+  and with two children at most there is little for them to say to each
+  other.
+- The notice reasons are `stop`, `interrupted`, `timeout` and `error`. The
+  runner cannot tell a full context window from another failed request, so
+  `ran out of room` is not used.
+- D1 is `ChatHub::wake_if_idle` and `TurnSource::Wake`: a woken turn opens
+  with no user message, reads the notice at its first step, and costs one
+  auto-continue. It covers background jobs as well. Work the person stopped
+  wakes nobody.
+- The completion check skips a turn that ended itself while its jobs or
+  agents still run; it would have made the model poll.
+- After a restart the parent is told which agents were cut off.
+
+`live background` runs it on a real model: an agent in the background, the
+report waking the session, then a second task on the same conversation.
+
 ### 4.3 A fork child keeps the parent's exact prefix — M
 
 dsh gives a fork child the same tool definitions and policy text as its
@@ -859,6 +922,15 @@ costing its new tokens and costing the whole prompt twice (once going in,
 once coming back). Apply to `subagent-fork` only; a fresh child gains
 nothing.
 
+**Shipped (2026-12-18)** for the text protocol. The child's charter travels
+with its task, and the tools it may not use stay listed and refuse
+(`SkillRegistry::refusing`). Under native tool calling a fork keeps its own
+prompt: children speak the text protocol, which the native prompt does not
+teach. Measured with `live fork` on a 36,000-token conversation (llama.cpp
+b13385, one slot): the first fork's first reply came after 0.5 s instead of
+5.1 s. The second and third took 0.6 s both before and after, because the
+server keeps recent prompts in host memory.
+
 ### 4.4 Team as a task board — M, after 4.2
 
 Four tools over the tree: create, get, list, update, where update is
@@ -869,6 +941,17 @@ agent needs to act on a task." It replaces the internals of `agent-team`,
 which becomes a mode switch per root session. Keep sica-rust's
 cited-claims check; dsh's board has no grounding guard.
 
+**Shipped (2026-12-18), beside `agent-team` rather than inside it.**
+`agents::board` has the four tools (`task-create`, `task-list`, `task-get`,
+`task-update`), opt-in on `skills/team-tasks.md`; the tasks are
+`EventKind::TeamTask` rows in the root's log. The roster skill stays as it
+is: its teammates report claims that cite their tool calls, which a board
+cannot ask for, and replacing it would have dropped that. The board has a
+lighter form of the check: a task completed by an agent with no successful
+tool call since it claimed it is marked unverified, judged from that
+agent's own log. The switch is per app, not per session, like every other
+opt-in here. There is no panel for it yet; the trajectory shows each change.
+
 ### 4.5 Goal driver refinements — S, any time
 
 - A round starts only after the agent's running children settle.
@@ -876,6 +959,10 @@ cited-claims check; dsh's board has no grounding guard.
   the person's input does not wait behind it.
 - `update-goal` ignores fields that do not apply to the action (1.6).
 - A shutdown disarms the driver but leaves the goal active.
+
+**Shipped (2026-12-18).** The first is `ChatHub::machine_next`. The second
+cannot happen here: a round starts directly and is never queued. The last
+was already so (`goal_armed` is not persisted).
 
 ## Wave 5 — scheduled tasks across sessions — L, only if wanted (R7)
 
@@ -894,6 +981,29 @@ pause, resume and run-now in the GUI. On one model server, `new` targets
 must queue. Old session-log reminders keep working unchanged; dsh did not
 migrate them and neither should this. Reference:
 `packages/schedule/schedule/README.md`, `packages/schedule/tool-schedule/README.md`.
+
+**Shipped (2026-12-18)** as `agents::tasks`: a store at
+`sica-settings/scheduled-tasks.json`, three tools (`scheduled-task-create`,
+`-list`, `-edit`) opt-in on `skills/scheduled-tasks.md`, and Settings ›
+Scheduled tasks with pause, resume, run now and delete. Where it differs from
+dsh:
+
+- An occurrence is claimed in the store *before* it is delivered, so a crash
+  between the two loses that run. dsh delivers first and can repeat one.
+- A start without a zone is read as the user's own clock and stored with this
+  computer's zone. dsh refuses it; a small model does not know the zone.
+- A task can only be created in a turn a person opened, and changed only in
+  such a turn or in a scheduled run. dsh has the prompt rule alone.
+- Two runs of a rule are at least five minutes apart (dsh: one), as for the
+  reminders.
+- Archiving a session with "stop" pauses its tasks; dsh deletes them.
+- The delivery message adds that the user may not be there to answer.
+
+A task that opens a new session waits until no session has a turn running.
+One that waits for an approval therefore holds the others back. There is no
+form for creating a task by hand and no delivery history beyond the last run.
+The rule is evaluated by the `rrule` crate, which needed no crate the
+lockfile did not have.
 
 ## Wave 6 — UI
 
@@ -920,7 +1030,16 @@ Ordered by value for one person at a desktop. Read
 - **6.3.** Rows can be pinned above the groups (stored in `settings.json`) and marked unread. A red dot marks a session whose last turn failed. While a session waits on a person, "Approval", "Plan review" or "Answer" replaces its time. "Copy session ID" is in the menu. Archive undo and filter belong to 3.4.
 - **6.7.** The trajectory's Statistics table.
 
-The work turned up an older bug: `kit::pill` sensed hover only, so egui never reported a click on it. Every pill toggle had been dead since 2026-09-04: the log-panel filters, the details tabs, Inspect/Details on tool rows, onboarding's provider pills and the trajectory toggles. `kit::tests::a_pill_takes_a_click` pins the fix. None of this has been looked at in the running app yet.
+**Shipped (2026-12-18): 6.4–6.6 and 6.8–6.11, in part.**
+- **6.4.** `work_details::WorkDetails`, Settings › General. A turn still running has a header per model step, not one for the whole turn: a running turn is one row per step in the transcript, and only a reloaded one is whole.
+- **6.5.** `file_menu`: session rows, workspace headers, produced files, file tool rows and sent images. Not done: links and paths inside a reply, because egui's markdown viewer does not say which link is under the pointer.
+- **6.6.** All of it. A job row's output comes from `Request::JobTail`, asked once a second while the row is open.
+- **6.8.** `agents::limits` reads `sica-settings/harness.toml` once per process, so a limit and the description that quotes it agree and the prompt does not change under a session. Eight limits can be edited; the compaction shares, repeat-guard thresholds, parallel pool and agent depth stay constants.
+- **6.9.** The answered card, the read-only card in the row, and the typed answer returned to the draft.
+- **6.10.** A menu "N agents running" in the header, shown only while some are. Jobs keep their own button, which also lists finished jobs, because it is the way to their output.
+- **6.11.** Secret masking, code and terminal sizes with `Ctrl +` / `Ctrl -` / `Ctrl 0`, and Quote. egui's whole-window zoom on those keys is off. The fork divider came with 3.1.
+
+The work turned up an older bug: `kit::pill` sensed hover only, so egui never reported a click on it. Every pill toggle had been dead since 2026-09-04: the log-panel filters, the details tabs, Inspect/Details on tool rows, onboarding's provider pills and the trajectory toggles. `kit::tests::a_pill_takes_a_click` pins the fix. Three more came out of the second half: a question card stayed on screen after its question had timed out, produced-file chips opened the app's default folder instead of the session's, and the MCP on/off switch could write `enabled` into a file's `[env]` table. The surfaces are covered by headless click tests; nobody has looked at them in the running app yet.
 
 **Review rules to add to the UI guide** (from `docs/ui-design-review-cases.md`,
 `docs/ui-radius.md`, `docs/defensive-patterns/client-components.md`),
@@ -971,6 +1090,13 @@ stay a file-tool matter, as in dsh.
 Decision D3. `builtins.rs:486` adds `SICA_SESSION_ID` and removes nothing.
 Implement in `agents::shell::shell_command` so every spawn path gets it.
 
+**Shipped (2026-12-18)** as `agents::env_guard`, applied to shell commands,
+background jobs and user hooks; `SICA_SESSION_ID` stays. Names containing
+`KEY`, `PASSWORD`, `SECRET` or `TOKEN` are withheld. `sica-settings/shell.toml`
+has `scrub_env` and `allow_env`, also in Settings › Integrations, and is read
+per command. A file that does not parse withholds everything. MCP servers are
+left alone: the person configured them.
+
 ### 7.3 MCP — M + M + S
 
 - **On-demand tool loading.** With `toolLoading: on-demand`, a server
@@ -987,6 +1113,14 @@ Implement in `agents::shell::shell_command` so every spawn path gets it.
 - **Probe** (connect, list, close, without mounting) behind a "Test"
   button, and error codes that say whether a call's outcome is known.
 
+**Shipped (2026-12-18).** `tool_loading = "on-demand"` adds
+`mcp__<server>__load_tools` and lists the other tools by name and one line.
+They stay callable under their own names, so hooks and approval rules see the
+same calls. `agents::mcp_import` reads both tools' files and names the
+variables a server had there without copying a value. Only servers started as a
+command can be imported: the client speaks stdio. "Test" starts a server,
+lists its tools and stops it.
+
 ### 7.4 Feedback categories — S
 
 dsh's message ratings carry one of seven categories (task result,
@@ -994,6 +1128,10 @@ instruction following, product interaction, service stability, resource
 cost, security/privacy/permission, other) and are never shown to the
 model. Add the category to `RateMessage` and feed a thumbs-down into the
 idealist as a ticket source.
+
+**Shipped (2026-12-18).** A poor rating opens a row with the seven categories
+and a note. Choosing one files a ticket, whose text is the note and the
+category; a bare thumbs-down files nothing, since there is nothing to act on.
 
 ## Wave 8 — testing and measurement
 
@@ -1005,6 +1143,11 @@ idealist as a ticket source.
   record the prompt-dependent part of `token_usage` once per scenario
   class and compare the rest exactly. This needs a design note first; it
   is an inference from dsh's layout, not a recipe.
+  **Shipped (2026-12-18)**, simpler than that: `snapshot::discount_prompt`
+  subtracts the system prompt's own size, which each log carries in its
+  envelopes, from both sides before comparing. A prompt edit moves no
+  recording, and none had to be re-recorded. The estimate rounds up, so a
+  count that is off by one is accepted.
 - **8.2 A `bench` binary beside smoke and replay — M.** Two gates to start:
   prompt-to-first-request on a long synthetic history (dsh: median of five
   fresh processes against a fixed budget), and a fold of a 40,000-event
@@ -1057,7 +1200,9 @@ idealist as a ticket source.
 5. **Wave 3**: 3.1, 3.2, 3.4; then 3.3 with 8.4.
 6. **Wave 4** in its four steps, after decision D1. 4.5 can go any time.
 7. **6.4–6.11**, **7.2–7.4** and **8.1** as fill-in work.
-8. **Wave 5** if wanted. **7.1** last, on a machine where the ACL
+   *All of 1–7 shipped on 2026-12-18, apart from 3.3 (measured, not
+   needed yet).*
+8. **Wave 5** shipped with them. **7.1** last, on a machine where the ACL
    behaviour can be checked by hand. **3.7** after 3.2 if two sessions on
    one repository becomes a real need.
 
