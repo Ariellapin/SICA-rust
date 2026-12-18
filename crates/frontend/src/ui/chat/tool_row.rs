@@ -33,7 +33,7 @@ pub fn title_of(skill: &str) -> &'static str {
         "run-cli" => "Bash",
         "run-pwsh" => "Pwsh",
         "write-file" => "Write",
-        "edit-file" => "Edit",
+        "edit-file" | "apply-patch" => "Edit",
         "skill-creator" | "model-eval" => "Code",
         "subagent" | "subagent-fork" | "ralph" | "agent-team" | "workflow" => "Delegate",
         "todo-write" => "To-dos",
@@ -681,6 +681,9 @@ fn summary_of(chip: &ToolChip, state: ToolState) -> String {
             .unwrap_or("failed");
         return kit::one_line(first, 140);
     }
+    if let Some(files) = patched_files(chip) {
+        return kit::one_line(&files, 140);
+    }
     if let Some(arg) = first_quoted(&chip.args_preview) {
         return kit::one_line(&arg, 140);
     }
@@ -696,6 +699,26 @@ fn summary_of(chip: &ToolChip, state: ToolState) -> String {
     } else {
         kit::one_line(rest, 140)
     }
+}
+
+/// The files a patch is about, in its own order: its only argument is the
+/// whole patch, which names nothing at a glance. `None` for any other tool,
+/// and for a patch that does not parse.
+fn patched_files(chip: &ToolChip) -> Option<String> {
+    use agents::patch::Op;
+    if chip.name != agents::patch::APPLY_PATCH_NAME {
+        return None;
+    }
+    let ops = agents::patch::parse(agents::patch::input_arg(&args_of(chip))?).ok()?;
+    let files: Vec<String> = ops
+        .into_iter()
+        .map(|op| match op {
+            Op::Add { path, .. } | Op::Update { path, move_to: None, .. } => path,
+            Op::Update { path, move_to: Some(to), .. } => format!("{path} → {to}"),
+            Op::Delete { path } => format!("{path} (deleted)"),
+        })
+        .collect();
+    (!files.is_empty()).then(|| files.join(", "))
 }
 
 /// First `'…'` run of the rendered call, which is where the parser puts the
@@ -1158,6 +1181,25 @@ mod tests {
         assert_eq!(alike(&chips, &[0, 1, 2, 3, 4]), 2);
         assert_eq!(alike(&chips, &[2, 3, 4]), 2, "both searches; the running one stands alone");
         assert_eq!(alike(&chips, &[4]), 0);
+    }
+
+    #[test]
+    fn a_patch_is_named_by_the_files_it_is_about() {
+        let patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n+y\n\
+                     *** Add File: b.rs\n+z\n*** Delete File: c.rs\n\
+                     *** Update File: d.rs\n*** Move to: e.rs\n@@\n-x\n+y\n*** End Patch";
+        let mut chip = done("apply-patch", &serde_json::json!({"input": patch}).to_string(), "");
+        chip.args_preview = format!("apply-patch '{patch}'");
+        let files = "a.rs, b.rs, c.rs (deleted), d.rs → e.rs";
+        assert_eq!(summary_of(&chip, ToolState::Ok), files);
+        assert_eq!(headline(&chip, false), format!("Edit {files}"));
+        // A failure says what went wrong, like any other row's.
+        chip.summary = "a.rs: no match".into();
+        assert_eq!(summary_of(&chip, ToolState::Error), "a.rs: no match");
+        // Not a patch at all: the argument as it was sent.
+        chip.args_json = r#"{"input":"nonsense"}"#.into();
+        chip.args_preview = "apply-patch 'nonsense'".into();
+        assert_eq!(summary_of(&chip, ToolState::Ok), "nonsense");
     }
 
     #[test]

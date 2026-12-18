@@ -81,7 +81,7 @@ impl Icon {
             "read-file" => Icon::Read,
             "run-cli" | "run-pwsh" | "job-output" | "job-list" | "job-kill" => Icon::Bash,
             "write-file" => Icon::Write,
-            "edit-file" => Icon::Edit,
+            "edit-file" | "apply-patch" => Icon::Edit,
             "skill-creator" | "model-eval" => Icon::Code,
             "todo-write" => Icon::Todo,
             "create-goal" | "get-goal" | "update-goal" => Icon::Goal,
