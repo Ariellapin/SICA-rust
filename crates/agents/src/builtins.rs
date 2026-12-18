@@ -617,7 +617,9 @@ async fn run_shell(
     let hint = (!ok)
         .then(|| {
             shell::failure_hint(run.shell, run.command, &stderr).or_else(|| {
-                shell::silent_exit_hint(run.shell, run.command, code.unwrap_or(-1), &stderr)
+                let code = code.unwrap_or(-1);
+                shell::silent_exit_hint(run.shell, run.command, code, &stderr)
+                    .or_else(|| shell::redirected_stderr_hint(run.shell, run.command, code, &stderr))
                     .map(str::to_string)
             })
             .or_else(|| crate::env_guard::hint(&format!("{}\n{stdout}\n{stderr}", run.command)))
@@ -1512,6 +1514,38 @@ fn gnu_basic_to_rust(p: &str) -> String {
     out
 }
 
+/// The error for a search that starts nowhere, with what is there instead:
+/// the nearest folder that does exist and the folders in it. A model
+/// guesses `src` in a workspace that keeps its code in `crates/` (ticket
+/// 455d30bafd28). Only a folder inside the working directory is listed.
+fn no_such_path(root: &Path, path: &Path) -> String {
+    const MAX_LISTED: usize = 20;
+    let mut msg = format!("no such path: {}", path.display());
+    let Some(near) = path.ancestors().skip(1).find(|a| a.is_dir()) else { return msg };
+    if !near.starts_with(root) {
+        return msg;
+    }
+    let mut dirs: Vec<String> = fs::read_dir(near)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    dirs.sort();
+    let more = dirs.len().saturating_sub(MAX_LISTED);
+    dirs.truncate(MAX_LISTED);
+    msg.push_str(&format!(" — {} exists", near.display()));
+    if !dirs.is_empty() {
+        msg.push_str(&format!("; its folders: {}", dirs.join(", ")));
+        if more > 0 {
+            msg.push_str(&format!(" and {more} more"));
+        }
+    }
+    msg
+}
+
 pub struct Grep {
     pub root: PathBuf,
     /// The app's own skill folder, searched for a `skills/…` path the
@@ -1563,7 +1597,7 @@ impl Skill for Grep {
             Err(e) => return err(&e),
         };
         if !start.exists() {
-            return err(&format!("no such path: {}", start.display()));
+            return err(&no_such_path(&root, &start));
         }
 
         let mut hits = match &re {
@@ -2409,6 +2443,26 @@ mod tests {
     /// Written with a bare `(` it does not compile as a Rust regex; without
     /// one it compiles to a literal `|` and finds nothing. Both are read as
     /// the alternation the model meant, and the result says so.
+    /// 455d30bafd28: `src` guessed in a workspace that has `crates/`.
+    #[tokio::test]
+    async fn grep_on_a_missing_path_says_what_is_there() {
+        let dir = std::env::temp_dir().join(format!("sica-grep-missing-{}", std::process::id()));
+        for d in ["crates", "docs", ".git"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("Cargo.toml"), "x").unwrap();
+        let g = Grep::new(dir.clone());
+        let out = g
+            .run(serde_json::json!({ "pattern": "x", "path": "src/deep" }), ctx())
+            .await;
+        assert!(!out.ok && out.summary.starts_with("no such path: "), "{}", out.summary);
+        assert!(out.summary.ends_with("exists; its folders: crates, docs"), "{}", out.summary);
+        // Nothing outside the working directory is listed.
+        let outside = no_such_path(&dir.join("crates"), &dir.join("nope"));
+        assert!(!outside.contains("folders"), "{outside}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn grep_reads_gnu_basic_alternation() {
         let dir = tempdir();

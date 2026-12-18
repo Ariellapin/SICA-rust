@@ -301,19 +301,49 @@ pub fn failure_hint(shell: Shell, command: &str, stderr: &str) -> Option<String>
 /// for one long enough to run from a file, whose exit code follows `exit`
 /// and uncaught errors only (see [`run_file_line`]).
 pub fn silent_exit_hint(shell: Shell, command: &str, code: i32, stderr: &str) -> Option<&'static str> {
-    if shell != Shell::PowerShell || code != 1 || !stderr.trim().is_empty() {
-        return None;
-    }
-    if command.encode_utf16().count() > PWSH_INLINE_MAX || has_exit_statement(command) {
+    if !stderr.trim().is_empty() || !is_implicit_exit_1(shell, command, code) {
         return None;
     }
     Some(
         "exit=1 with nothing on stderr means only that the command's last statement did not \
          succeed — most often a lookup under `-ErrorAction SilentlyContinue` that found \
          nothing, or a program that exited non-zero (PowerShell reports any non-zero code \
-         as 1). Nothing else went wrong: the stdout above is everything it printed, so read \
+         as 1) or whose stderr was redirected with `2>&1`. Nothing else went wrong: the stdout above is everything it printed, so read \
          it as the answer. For a program's real exit code, end the command with \
          `; $LASTEXITCODE`.",
+    )
+}
+
+/// Whether PowerShell chose this exit code 1 itself, from how the last
+/// statement went, rather than the command asking for it.
+fn is_implicit_exit_1(shell: Shell, command: &str, code: i32) -> bool {
+    shell == Shell::PowerShell
+        && code == 1
+        && command.encode_utf16().count() <= PWSH_INLINE_MAX
+        && !has_exit_statement(command)
+}
+
+/// What to say when Windows PowerShell wrapped a program's stderr in an
+/// error record. Under `2>&1` it does that to the first line the program
+/// writes there, calls the statement failed, and exits 1 whatever the
+/// program's own code was. Ticket ab36ea73783a was a `cargo check … 2>&1 |
+/// Select-Object -Last 25` that had finished cleanly. The code cannot be
+/// recovered afterwards, so the hint does not say the program succeeded.
+pub fn redirected_stderr_hint(
+    shell: Shell,
+    command: &str,
+    code: i32,
+    stderr: &str,
+) -> Option<&'static str> {
+    if !stderr.contains("NativeCommandError") || !is_implicit_exit_1(shell, command, code) {
+        return None;
+    }
+    Some(
+        "exit=1 and the `NativeCommandError` block come from `2>&1`: Windows PowerShell turns \
+         what a program writes to stderr into error records and then exits 1, even when the \
+         program succeeded. Judge by the program's own output above. stderr is captured \
+         without `2>&1`, so leave it out; if you need it for a pipe, end the command with \
+         `; exit $LASTEXITCODE` to get the program's real exit code.",
     )
 }
 
@@ -749,6 +779,35 @@ mod tests {
         // Run from a file, the exit code means something else.
         let long = format!("Write-Output '{}'", "x".repeat(PWSH_INLINE_MAX));
         assert_eq!(silent_exit_hint(ps, &long, 1, ""), None);
+    }
+
+    /// ab36ea73783a: `2>&1` on a program that succeeded comes back as
+    /// exit 1, and the way out the hint names gives the real code.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn redirected_stderr_is_explained() {
+        let ps = Shell::PowerShell;
+        let run = |command: String| async move {
+            let out = pwsh_command(&command).0.output().await.expect("spawn");
+            (out.status.code().unwrap(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let ok = "cmd /c \"echo note 1>&2\" 2>&1 | Select-Object -Last 5";
+        let (code, stderr) = run(ok.into()).await;
+        assert_eq!(code, 1, "{stderr}");
+        let hint = redirected_stderr_hint(ps, ok, code, &stderr).expect("a hint");
+        assert!(hint.contains("; exit $LASTEXITCODE"), "{hint}");
+
+        for (program_code, expected) in [(0, 0), (3, 3)] {
+            let cmd = format!(
+                "cmd /c \"echo note 1>&2 & exit {program_code}\" 2>&1 | Select-Object -Last 5; exit $LASTEXITCODE"
+            );
+            let (code, stderr) = run(cmd.clone()).await;
+            assert_eq!(code, expected, "{stderr}");
+            // The code is the program's own now, even when it is a 1.
+            assert_eq!(redirected_stderr_hint(ps, &cmd, 1, &stderr), None);
+        }
+        assert_eq!(redirected_stderr_hint(ps, ok, 1, "Get-Item : not found"), None);
+        assert_eq!(redirected_stderr_hint(Shell::Cmd, ok, 1, &stderr), None);
     }
 
     #[test]

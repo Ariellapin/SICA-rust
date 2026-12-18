@@ -94,6 +94,9 @@ pub fn is_caller_error(t: &Trigger) -> bool {
         || lower.contains("cannot find the file");
     match skill {
         "read-file" => not_found,
+        // A guessed folder (ticket 455d30bafd28); the error lists the real
+        // ones.
+        "grep" => lower.starts_with("no such path: "),
         "edit-file" => {
             not_found
                 || lower.starts_with("old text not found")
@@ -317,6 +320,7 @@ mod tests {
         for (skill, msg) in [
             ("read-file", "no such file: C:\\w\\x.txt — check the path"),
             ("read-file", "stat C:\\w\\x.txt: The system cannot find the file specified. (os error 2)"),
+            ("grep", "no such path: C:\\w\\src — C:\\w exists; its folders: crates, docs"),
             ("edit-file", "old text not found — the file may have changed since you read it"),
             ("edit-file", "old text matches 3 times — include more surrounding lines"),
             ("edit-file", "no such file: x.txt — edit-file only edits existing files"),

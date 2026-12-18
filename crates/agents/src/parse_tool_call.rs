@@ -454,7 +454,9 @@ fn verbatim_tokens(s: &str) -> Option<Vec<String>> {
 fn single_span(s: &str) -> Option<Vec<String>> {
     let mut s = s.trim();
     let mut extras: Vec<String> = Vec::new();
-    while let Some((rest, kv)) = peel_kv_token(s).or_else(|| peel_bare_kv(s)) {
+    while let Some((rest, kv)) =
+        peel_kv_token(s).or_else(|| peel_quoted_value_kv(s)).or_else(|| peel_bare_kv(s))
+    {
         extras.insert(0, kv);
         s = rest;
     }
@@ -499,6 +501,24 @@ fn peel_bare_kv(s: &str) -> Option<(&str, String)> {
         return None;
     }
     Some((before.trim_end(), word.to_string()))
+}
+
+/// Peel one trailing `key='value'` off `s`: a bare name with a quoted
+/// value, which may hold spaces (`cwd='C:\Program Files\x'`). Like
+/// [`peel_kv_token`] it has to follow the quote that closed the argument
+/// before it, so a `X='y'` inside a command is not taken for one. Left in,
+/// the tail became part of the command (ticket 1f2135a891c4).
+fn peel_quoted_value_kv(s: &str) -> Option<(&str, String)> {
+    let q = s.chars().last().filter(|c| *c == '\'' || *c == '"')?;
+    let body = &s[..s.len() - 1];
+    let open = body.rfind(q)?;
+    let value = &body[open + 1..];
+    let (before, key) = body[..open].strip_suffix('=')?.rsplit_once(char::is_whitespace)?;
+    let rest = before.trim_end();
+    if !is_arg_name(key) || !rest.ends_with(['\'', '"']) {
+        return None;
+    }
+    Some((rest, format!("{key}={value}")))
 }
 
 /// A token worth keeping apart from a one-argument skill's argument: a
@@ -1468,6 +1488,18 @@ fn tokenize_args(args_part: &str) -> Option<Vec<String>> {
             chars.next();
             continue;
         }
+        // `replace_all='true'` after the positionals: the quotes are the
+        // value's, not part of it.
+        let mut name = String::new();
+        if !out.is_empty() {
+            let run: String = chars.clone().take_while(|c| *c != '\'' && *c != '"').collect();
+            let quote_follows = chars.clone().nth(run.chars().count()).is_some();
+            if quote_follows && run.strip_suffix('=').is_some_and(is_arg_name) {
+                chars.by_ref().take(run.len()).for_each(drop);
+                name = run;
+            }
+        }
+        let Some(&c) = chars.peek() else { break };
         if c == '\'' || c == '"' {
             let quote = c;
             chars.next();
@@ -1505,7 +1537,7 @@ fn tokenize_args(args_part: &str) -> Option<Vec<String>> {
             if !closed {
                 return None;
             }
-            out.push(buf);
+            out.push(format!("{name}{buf}"));
         } else {
             // Bare unquoted run — take the rest of the args part as one value.
             let mut buf = String::new();
@@ -1606,6 +1638,45 @@ mod tests {
         // up to the ` > ` becomes one positional value.
         let tc = extract("run-cli echo hi > does echo work").unwrap();
         assert_eq!(tc.raw_args, vec!["echo hi".to_string()]);
+    }
+
+    #[test]
+    fn a_bare_key_with_a_quoted_value_is_a_named_arg() {
+        // Ticket 1f2135a891c4: the tail stayed glued to the command, and
+        // PowerShell died on `' background='true`.
+        let args = |line: &str| extract_for(line, arity).unwrap().raw_args;
+        let tc = extract_for(
+            "run-pwsh 'Start-Sleep 3; 1..5 | ForEach-Object { \"tick $_\" }; \"job done\"' \
+             background='true' > start it as a background job",
+            arity,
+        )
+        .unwrap();
+        assert_eq!(
+            tc.raw_args,
+            vec!["Start-Sleep 3; 1..5 | ForEach-Object { \"tick $_\" }; \"job done\"", "background=true"]
+        );
+        assert_eq!(tc.expectation, "start it as a background job");
+        // A value with spaces, either quote, several in a row, mixed forms.
+        assert_eq!(
+            args(r#"run-pwsh 'dir' cwd="C:\new dir" 'background=true' timeout_secs=60 > x y"#),
+            vec!["dir", r"cwd=C:\new dir", "background=true", "timeout_secs=60"]
+        );
+        // The same shape inside a command is the command's own.
+        for cmd in ["echo 'a' FOO='b'", "cargo run X='y'", "$x='a'; $y='b'"] {
+            assert_eq!(args(&format!("run-pwsh '{cmd}' > x y")), vec![cmd], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_named_value_after_several_positionals_loses_its_quotes() {
+        assert_eq!(
+            tokenize_args(r"'a.txt' 'x' 'y' replace_all='true' note='two words'").unwrap(),
+            vec!["a.txt", "x", "y", "replace_all=true", "note=two words"]
+        );
+        // Opening the arguments, or not a name: one bare value, as before.
+        assert_eq!(tokenize_args("FOO='x y' make").unwrap(), vec!["FOO='x y' make"]);
+        assert_eq!(tokenize_args("'a' b c='d'").unwrap(), vec!["a", "b c='d'"]);
+        assert_eq!(tokenize_args("'a' start=").unwrap(), vec!["a", "start="]);
     }
 
     #[test]
