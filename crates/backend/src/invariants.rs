@@ -88,7 +88,10 @@ pub fn report(events: &dyn agents::EventSink, violations: Vec<Violation>) {
 
 /// **request-matches-log.** The messages that went on the wire, minus the
 /// composed system prompt and minus the trimmer's wire-only notice, must be
-/// a suffix of the wire form of the log's own derived history.
+/// the wire form of the log's own derived history with nothing but a run of
+/// messages cut out: from the front, or from right after the compaction
+/// checkpoints at the front, which the trimmer keeps
+/// (`agents::context::trim_to_budget`).
 ///
 /// `sent` is what the request carried; `from_log` is the same mapping
 /// applied to a *fresh* derivation. Divergence means a request the log
@@ -113,10 +116,18 @@ pub fn check_request_matches_log(
             ),
         )];
     }
-    // Compare against the tail: the trimmer drops from the front.
-    let tail = &from_log[from_log.len() - sent.len()..];
-    for (i, (a, b)) in sent.iter().zip(tail.iter()).enumerate() {
-        if a.role != b.role || a.content.text() != b.content.text() {
+    // The checkpoints the trimmer kept are compared where they stand, and
+    // everything after them against the tail: what it drops is the oldest
+    // of the rest.
+    let same = |a: &ChatMessage, b: &ChatMessage| a.role == b.role && a.content.text() == b.content.text();
+    let head = sent
+        .iter()
+        .zip(from_log)
+        .take_while(|(a, b)| agents::compact::is_checkpoint(&a.content.text()) && same(a, b))
+        .count();
+    let tail = &from_log[from_log.len() - (sent.len() - head)..];
+    for (i, (a, b)) in sent.iter().enumerate().skip(head).zip(tail.iter()).map(|((i, a), b)| (i, (a, b))) {
+        if !same(a, b) {
             return vec![Violation::new(
                 "request-matches-log",
                 format!(
@@ -342,6 +353,31 @@ mod tests {
             check_request_matches_log(&sent, &log).is_empty(),
             "the wire-only trim notice must not read as an extra message"
         );
+    }
+
+    /// The trimmer keeps a compaction checkpoint and drops what follows it
+    /// (long-session plan A2), so the request is the log's history with a
+    /// hole after the summary. Only a hole is allowed: a summary the log
+    /// does not open with is still a divergence.
+    #[test]
+    fn a_request_trimmed_behind_its_summary_matches_the_log() {
+        let summary = format!("{} what happened before", protocol::CONTEXT_SUMMARY_PREFIX);
+        let log = vec![msg("user", &summary), msg("assistant", "old"), msg("user", "a"), msg("assistant", "b")];
+        let sent = vec![
+            msg("system", "prompt"),
+            msg("user", &summary),
+            msg(
+                "user",
+                &format!("{} the 1 oldest message(s) after the summary]", agents::context::CONTEXT_NOTICE_PREFIX),
+            ),
+            msg("user", "a"),
+            msg("assistant", "b"),
+        ];
+        assert!(check_request_matches_log(&sent, &log).is_empty());
+
+        let other = format!("{} something else", protocol::CONTEXT_SUMMARY_PREFIX);
+        let forged = vec![msg("user", &other), msg("user", "a"), msg("assistant", "b")];
+        assert_eq!(check_request_matches_log(&forged, &log).len(), 1);
     }
 
     #[test]

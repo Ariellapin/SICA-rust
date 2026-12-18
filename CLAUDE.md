@@ -23,6 +23,7 @@ See [docs/architecture.md](docs/architecture.md#what-this-is).
 .\run.ps1 run   -p frontend                  # launches the GUI
 .\run.ps1 run   -p frontend --bin smoke      # headless E2E smoke test
 .\run.ps1 run   -p frontend --bin replay     # recorded-session evals
+.\run.ps1 run   -p frontend --bin live -- --base-url http://127.0.0.1:8001 --model <id> --dialect hermes "a prompt"   # one real turn against a running model, in a scratch tree; prints what the model did, asserts nothing
 ```
 
 Cargo filters are forwarded verbatim (`.\run.ps1 test -p agents md_skill`). To pass
@@ -46,10 +47,11 @@ change to the turn loop, compaction, the spill policy or the tool pipeline.
 turns on the §14.3 invariant companions, and treats a backend ERROR line as
 a failure.
 
-[crates/frontend/src/bin/live.rs](crates/frontend/src/bin/live.rs) asks the
-questions those two cannot, against a real model server:
-`.\run.ps1 run -p frontend --bin live -- schedule http://127.0.0.1:8001`.
-It is not a gate. Run it with nothing else using the server.
+[crates/frontend/src/bin/livecheck.rs](crates/frontend/src/bin/livecheck.rs)
+asks the questions those two cannot, against a real model server:
+`.\run.ps1 run -p frontend --bin livecheck -- schedule http://127.0.0.1:8001`.
+It is not a gate. Run it with nothing else using the server. `--bin live`
+(above) is the free-form one: your prompts, and what the model did with them.
 
 ## Workspace layout
 
@@ -157,9 +159,10 @@ Seven crates, dependency direction strictly downward. Details in
   provider TOML (`line` | `json` | `hermes` | `xml`), and the model can change
   it with the unlisted `set-dialect` tool. Child runs (`subagent`, `ralph`,
   `agent-team`, `workflow`) are taught the same format through
-  `ToolSubAgent::dialect` and `dialect::child_form`. The default (`line`) must
-  keep the prompt, the envelope options, the child charters and the child-run
-  correction byte-identical — tests pin them — and every example a dialect
+  `ToolSubAgent::dialect` and `dialect::child_form`. The default (`line`) adds
+  only a two-sentence pointer to `set-dialect` to the prompt, and must keep the
+  envelope options, the child charters and the child-run correction
+  byte-identical — tests pin them — and every example a dialect
   teaches has to parse (`agents::dialect` tests). See
   [docs/notes/2026-12-17-tool-call-dialects.md](docs/notes/2026-12-17-tool-call-dialects.md).
 - Decisions the code cannot explain go in `docs/notes/<date>-<topic>.md`

@@ -58,7 +58,7 @@ the invariant checks nothing, which is weaker but never wrong.
 
 ## Measured
 
-`live prefix` (crates/frontend/src/bin/live.rs) against llama.cpp b13385,
+`livecheck prefix` (crates/frontend/src/bin/livecheck.rs) against llama.cpp b13385,
 Qwen4-35B-A3B Q4_K_M, one slot, 36,100 prompt tokens, each follow-up in a
 new clock minute:
 

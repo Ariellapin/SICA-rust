@@ -162,12 +162,20 @@ pub fn child_form(dialect: ToolDialect) -> String {
     }
 }
 
-/// The system-prompt section for a connection whose dialect is not the
-/// default, or `None` for [`ToolDialect::Line`]: `memory.md` already
-/// teaches the line, and the section exists to override that.
+/// The system-prompt section for a connection's dialect. A dialect other
+/// than the default gets the form, an example and the naming rule, since the
+/// section has to override what `memory.md` teaches. [`ToolDialect::Line`]
+/// gets two sentences that only say the switch exists: live, 2026-12-18, a
+/// model asked to change its format on `line` searched the skills folder for
+/// `set-dialect`, found nothing, and concluded there was no such tool.
 pub fn prompt_section(dialect: ToolDialect) -> Option<String> {
     if dialect == ToolDialect::Line {
-        return None;
+        return Some(format!(
+            "## Tool-call format: line\n\n\
+             The invocation form above is one of four this harness reads. \
+             `{SET_DIALECT_NAME} '<name>'` switches to another and is not in the \
+             catalogue: `json`, `hermes` or `xml`."
+        ));
     }
     let names = naming_rule(dialect);
     Some(format!(
@@ -340,8 +348,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_dialect_adds_nothing_to_the_prompt() {
-        assert_eq!(prompt_section(ToolDialect::Line), None);
+    fn every_dialects_section_names_the_switch() {
+        // The default's section is a pointer, not a lesson: it must stay
+        // short, because every request on every default connection pays it.
+        let line = prompt_section(ToolDialect::Line).unwrap();
+        assert!(line.contains(SET_DIALECT_NAME));
+        assert!(line.len() < 220, "{} bytes: {line}", line.len());
+        assert!(!line.contains("{{"), "{line}");
         for dialect in [ToolDialect::Json, ToolDialect::Hermes, ToolDialect::Xml] {
             let section = prompt_section(dialect).unwrap();
             assert!(section.contains(dialect.label()));

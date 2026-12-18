@@ -539,8 +539,8 @@ mod tests {
     }
 
     /// A dialect other than the line `memory.md` teaches is a section right
-    /// after the brief; the default and the native modes add nothing, so
-    /// their prompts keep the bytes they had before dialects existed.
+    /// after the brief. The default gets a two-sentence pointer to
+    /// `set-dialect` there; the native modes add nothing.
     #[test]
     fn a_dialect_is_a_section_after_the_brief_in_text_mode_only() {
         let mut reg = SkillRegistry::new();
@@ -552,6 +552,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain.system, line.system);
+        assert!(
+            line.system.starts_with("MEMORY BODY\n\n## Tool-call format: line\n"),
+            "{}",
+            line.system
+        );
+        assert!(line.system.contains("set-dialect"), "{}", line.system);
 
         let hermes = for_main_agent_in(
             "MEMORY BODY", &reg, ToolMode::Text, ToolDialect::Hermes, &vars, None,

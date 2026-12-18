@@ -411,7 +411,7 @@ dsh: problems are reported all at once, not first-only; added lines take
 the line endings of the lines they replace (a mixed file stays mixed); an
 `@@` anchor that is not found is ignored rather than failing the hunk.
 `evals/apply-patch.toml` holds three cases for D4. Run on 2026-12-18 against
-Qwen4-35B-A3B Q4_K_M (`live patch`, five runs a case): add-file 5/5,
+Qwen4-35B-A3B Q4_K_M (`livecheck patch`, five runs a case): add-file 5/5,
 several-files 5/5, update-hunk 3/5. Both misses read the file first instead
 of patching, so every patch it did write was well formed. It stays opt-in:
 the update case is the common one, and this is one model.
@@ -458,7 +458,7 @@ from the newest one still in view, when that one is older than
 re-appends one after a compaction folded it. The plan line left the
 snapshot (2.3). `chat::each_request_begins_with_the_previous_one` pins the
 property: three turns, each request's messages a prefix of the next. Measured
-on a live llama.cpp server with `live prefix`: a follow-up on a 36,000-token
+on a live llama.cpp server with `livecheck prefix`: a follow-up on a 36,000-token
 conversation reads about 30 new tokens instead of 559 (0.4 s to the first
 token against 0.6 s). The premise above, that every turn discarded the
 whole cache, was wrong; the note has the trace. The
@@ -594,7 +594,7 @@ over. `CompactPolicy::handoff` (Settings › LLM, "Handoff sum") sends dsh's
 handoff directive instead of the eight sections.
 
 **Judged (2026-12-18): a tie, so the eight sections stay the default.**
-`live compact` plants 16 facts in the first 60% of a 130-turn session,
+`livecheck compact` plants 16 facts in the first 60% of a 130-turn session,
 folds it three times with 130 turns of new work before each later fold, and
 looks for every fact in each summary (Qwen4-35B-A3B Q4_K_M, four runs per
 style). Both styles kept 16 of 16 in every fold; sizes and times were
@@ -858,7 +858,7 @@ Where it differs from the text above:
   `Tool result for …` wording, so a child's log is not byte for byte what
   the child read.
 
-`live delegate` runs a real one. Its first run found that Qwen4-35B copies
+`livecheck delegate` runs a real one. Its first run found that Qwen4-35B copies
 the angle brackets of the contract's `<skill-name>` placeholder
 (`<grep> '…' > …</grep>`), which nothing parsed or flagged: the child's
 first call became its report. `parse_tool_call` now reads that form.
@@ -907,7 +907,7 @@ tokens together with the sentence above. Where it differs from dsh:
   agents still run; it would have made the model poll.
 - After a restart the parent is told which agents were cut off.
 
-`live background` runs it on a real model: an agent in the background, the
+`livecheck background` runs it on a real model: an agent in the background, the
 report waking the session, then a second task on the same conversation.
 
 ### 4.3 A fork child keeps the parent's exact prefix — M
@@ -928,7 +928,7 @@ nothing.
 with its task, and the tools it may not use stay listed and refuse
 (`SkillRegistry::refusing`). Under native tool calling a fork keeps its own
 prompt: children speak the text protocol, which the native prompt does not
-teach. Measured with `live fork` on a 36,000-token conversation (llama.cpp
+teach. Measured with `livecheck fork` on a 36,000-token conversation (llama.cpp
 b13385, one slot): the first fork's first reply came after 0.5 s instead of
 5.1 s. The second and third took 0.6 s both before and after, because the
 server keeps recent prompts in host memory.
