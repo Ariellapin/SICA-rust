@@ -7,7 +7,7 @@
 //! details → the sidebar collapses to 56 px only under 1024 px, via a
 //! separate override so re-widening restores the layout exactly.
 
-mod chat;
+pub mod chat;
 mod controls;
 pub mod fonts;
 pub mod icons;
@@ -16,6 +16,7 @@ pub mod kit;
 pub mod log_panel;
 mod onboarding;
 mod settings;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod strings;
 
@@ -112,8 +113,10 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
     }
     // Over the transcript, under the first-run dialog.
     chat::lightbox(app, ctx);
+    chat::file_menu(app, ctx);
     // Last, so it sits over everything the first run has no use for yet.
     onboarding::draw(app, ctx);
+    shortcuts::draw(app, ctx);
     draw_toast(app, ctx, central);
 }
 

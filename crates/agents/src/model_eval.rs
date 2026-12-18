@@ -1432,7 +1432,7 @@ fn live_system_prompt(registry: Option<&SkillRegistry>) -> String {
     let empty = SkillRegistry::new();
     let reg = registry.unwrap_or(&empty);
     let vars = crate::prompt::standard_vars("");
-    match crate::prompt::for_main_agent(&mem, reg, protocol::ToolMode::Text, &vars, None, None) {
+    match crate::prompt::for_main_agent(&mem, reg, protocol::ToolMode::Text, &vars, None) {
         Ok(r) => r.system,
         Err(e) => format!("[prompt assembly failed: {e}]"),
     }
@@ -1576,6 +1576,17 @@ mod tests {
 
     fn kinds(f: &[Failure]) -> Vec<FailKind> {
         f.iter().map(|x| x.kind).collect()
+    }
+
+    #[test]
+    fn the_apply_patch_suite_parses_and_names_only_that_tool() {
+        let s = parse_suite(include_str!("../../../evals/apply-patch.toml"), "apply-patch").unwrap();
+        assert_eq!(s.name, "apply-patch");
+        assert_eq!(s.cases.len(), 3);
+        for c in &s.cases {
+            let tools = c.expect_tool.as_ref().map(|t| t.as_slice()).unwrap_or_default();
+            assert_eq!(tools, vec![crate::patch::APPLY_PATCH_NAME], "{}", c.id);
+        }
     }
 
     #[test]

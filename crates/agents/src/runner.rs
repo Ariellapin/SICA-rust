@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use llm::client::{ChatMessage, LlmClient};
 use serde_json::Value;
+use sica_core::event::{ContextSource, EventKind, SurfaceOp};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -303,6 +304,55 @@ pub fn run_registry(base: Option<&Arc<SkillRegistry>>, schema: Option<&Value>) -
     Some(Arc::new(view))
 }
 
+/// Write one row of the child's own log, when it has one.
+async fn record(sub: &ToolSubAgent, kind: EventKind) -> u64 {
+    match &sub.child_log {
+        Some(log) => log.append(kind).await,
+        None => 0,
+    }
+}
+
+async fn record_reply(sub: &ToolSubAgent, reply: &str) {
+    record(sub, EventKind::AssistantMessage {
+        surface:    SurfaceOp::Append,
+        content:    reply.to_string(),
+        reasoning:  None,
+        tool_calls: None,
+    })
+    .await;
+}
+
+/// Something the runner told the child between its replies.
+async fn push_note(sub: &ToolSubAgent, transcript: &mut Vec<ChatMessage>, text: String) {
+    record(sub, EventKind::ContextInjected {
+        surface: SurfaceOp::Append,
+        source:  ContextSource::ToolNotice,
+        content: text.clone(),
+    })
+    .await;
+    transcript.push(ChatMessage::text("user", text));
+}
+
+/// Pass on what other agents sent this one (port plan 4.2). Returns whether
+/// anything arrived; `finishing` as in [`crate::subagent::ChildLog::messages`].
+async fn read_messages(
+    sub: &ToolSubAgent,
+    transcript: &mut Vec<ChatMessage>,
+    finishing: bool,
+) -> bool {
+    let messages = sub.child_log.as_ref().map(|l| l.messages(finishing)).unwrap_or_default();
+    for text in &messages {
+        record(sub, EventKind::ContextInjected {
+            surface: SurfaceOp::Append,
+            source:  ContextSource::AgentMessage { from: crate::delegate::LEAD.into() },
+            content: text.clone(),
+        })
+        .await;
+        transcript.push(ChatMessage::text("user", text.clone()));
+    }
+    !messages.is_empty()
+}
+
 /// Run one delegated conversation to its report.
 ///
 /// `transcript` is seeded by the caller ([`seed_transcript`]) and extended
@@ -325,9 +375,15 @@ pub async fn run_conversation(
     let mut calls: Vec<CallRecord> = Vec::new();
     let mut nudged = false;
     let mut reminded = false;
+    // A message from another agent is new work and brings a new budget.
+    let mut limit = spec.max_hops;
 
     loop {
+        if read_messages(sub, transcript, false).await {
+            limit = hops.saturating_add(spec.max_hops);
+        }
         let reply = llm_call(client, cancel, transcript.clone()).await?;
+        record_reply(sub, &reply).await;
         transcript.push(ChatMessage::text("assistant", reply.clone()));
 
         let call = reg.and_then(|r| parse_tool_call::extract_for(&reply, |n| r.arity(n)));
@@ -345,7 +401,7 @@ pub async fn run_conversation(
                 parse_tool_call::rejected_attempt(&reply, |n| r.by_name.contains_key(n))
             });
             if let Some(reason) = rejected {
-                let retrying = !nudged && hops < spec.max_hops;
+                let retrying = !nudged && hops < limit;
                 warn!(
                     label = %spec.label,
                     reason = %reason,
@@ -367,15 +423,12 @@ pub async fn run_conversation(
                     nudged = true;
                     // In the form the child's prompt taught it. No switch
                     // is offered: a child has no `set-dialect`.
-                    transcript.push(ChatMessage::text(
-                        "user",
-                        syntax_correction_in(&reason, sub.dialect, false),
-                    ));
+                    push_note(sub, transcript, syntax_correction_in(&reason, sub.dialect, false)).await;
                     continue;
                 }
             }
             // Prose where structured output was demanded is not a result.
-            if spec.schema.is_some() && !reminded && hops < spec.max_hops {
+            if spec.schema.is_some() && !reminded && hops < limit {
                 reminded = true;
                 sub.events.emit(protocol::Event::LogLine {
                     level:   "WARN".into(),
@@ -385,7 +438,11 @@ pub async fn run_conversation(
                         spec.label
                     ),
                 });
-                transcript.push(ChatMessage::text("user", STRUCTURED_REMINDER));
+                push_note(sub, transcript, STRUCTURED_REMINDER.to_string()).await;
+                continue;
+            }
+            if read_messages(sub, transcript, true).await {
+                limit = hops.saturating_add(spec.max_hops);
                 continue;
             }
             return Some(Report { text: reply, structured: None, tool_ok, tool_err, hops, calls });
@@ -412,18 +469,16 @@ pub async fn run_conversation(
                         calls,
                     });
                 }
-                Err(problem) if hops < spec.max_hops => {
+                Err(problem) if hops < limit => {
                     hops += 1;
                     tool_err += 1;
                     warn!(label = %spec.label, %problem, "runner: structured result rejected");
-                    transcript.push(ChatMessage::text(
-                        "user",
-                        format!(
-                            "Tool result for `{STRUCTURED_OUTPUT_NAME}` (error):\n{problem}\n\n\
-                             Nothing was recorded. Call it again with a corrected JSON \
-                             argument."
-                        ),
-                    ));
+                    let note = format!(
+                        "Tool result for `{STRUCTURED_OUTPUT_NAME}` (error):\n{problem}\n\n\
+                         Nothing was recorded. Call it again with a corrected JSON \
+                         argument."
+                    );
+                    push_note(sub, transcript, note).await;
                     continue;
                 }
                 Err(problem) => {
@@ -440,21 +495,20 @@ pub async fn run_conversation(
             }
         }
 
-        if hops >= spec.max_hops {
-            transcript.push(ChatMessage::text(
-                "user",
-                format!(
-                    "Tool budget ({}) exhausted — reply with your final {} now, \
-                     using what you already have.",
-                    spec.max_hops,
-                    if spec.schema.is_some() {
-                        format!("`{STRUCTURED_OUTPUT_NAME}` call")
-                    } else {
-                        "report".into()
-                    }
-                ),
-            ));
+        if hops >= limit {
+            let note = format!(
+                "Tool budget ({}) exhausted — reply with your final {} now, \
+                 using what you already have.",
+                spec.max_hops,
+                if spec.schema.is_some() {
+                    format!("`{STRUCTURED_OUTPUT_NAME}` call")
+                } else {
+                    "report".into()
+                }
+            );
+            push_note(sub, transcript, note).await;
             let last = llm_call(client, cancel, transcript.clone()).await?;
+            record_reply(sub, &last).await;
             transcript.push(ChatMessage::text("assistant", last.clone()));
             // One final chance to settle a structured run properly.
             if spec.schema.is_some() {
@@ -481,13 +535,27 @@ pub async fn run_conversation(
                     }
                 }
             }
+            if read_messages(sub, transcript, true).await {
+                limit = hops.saturating_add(spec.max_hops);
+                continue;
+            }
             return Some(Report { text: last, structured: None, tool_ok, tool_err, hops, calls });
         }
         hops += 1;
 
         // `reg` is Some here — `call` only exists when it was.
         let r = reg.expect("tool call parsed without a registry");
-        let outcome = match r.resolve(&call) {
+        let resolved = r.resolve(&call);
+        let call_seq = record(sub, EventKind::ToolCall {
+            name:         call.skill.clone(),
+            args_preview: call.raw_args.join(" "),
+            expectation:  call.expectation.clone(),
+            call_id:      None,
+            args_json:    resolved.as_ref().map(|(_, args)| args.to_string()),
+        })
+        .await;
+        let trusted = resolved.as_ref().map(|(skill, _)| skill.trusted()).unwrap_or(true);
+        let outcome = match resolved {
             Some((skill, args)) => {
                 sub.run(ToolInvocation {
                     skill:       &*skill,
@@ -503,6 +571,17 @@ pub async fn run_conversation(
             },
         };
         if outcome.ok { tool_ok += 1 } else { tool_err += 1 }
+        record(sub, EventKind::ToolResult {
+            surface:      SurfaceOp::Append,
+            call_seq,
+            skill:        call.skill.clone(),
+            tool_call_id: None,
+            ok:           outcome.ok,
+            summary:      outcome.summary.clone(),
+            trusted,
+            pruned:       false,
+        })
+        .await;
         let call_id = format!("call-{}", spec.call_seq_start + calls.len() + 1);
         calls.push(CallRecord {
             id:    call_id.clone(),

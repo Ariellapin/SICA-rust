@@ -419,7 +419,7 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             .on_hover_text("Hides them from the list; the logs stay on disk")
             .clicked()
         {
-            remove = Some(|session_id| Request::ArchiveSession { session_id });
+            remove = Some(|session_id| Request::ArchiveSession { session_id, stop: false });
         }
         // What is left of the row, so a long count elides rather than running
         // under the buttons.
@@ -440,6 +440,93 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if let Some(request) = remove {
         let ids = app.chat.selection.take();
         app.remove_sessions(&ids, request);
+    }
+}
+
+/// Work the frontend can see running in a session: a turn, a question for
+/// the person, a reminder. Background jobs only the backend knows; an
+/// archive it refuses for them comes back as an error naming them.
+fn has_live_work(app: &App, id: u64) -> bool {
+    app.chat.running_sessions.contains(&id)
+        || app.chat.waiting_sessions.contains_key(&id)
+        || app.chat.sessions.iter().any(|s| s.id == id && s.scheduled)
+}
+
+/// How long Undo stays offered after an archive.
+const UNDO_ARCHIVE_SECS: u64 = 8;
+
+/// "Archived <title> · Undo" for a few seconds after an archive, and the
+/// archived view's rows (port plan 3.4).
+fn archive_rows(app: &mut App, ui: &mut egui::Ui) {
+    let t = app.theme;
+    if let Some((id, title, at)) = app.chat.undo_archive.clone() {
+        if at.elapsed().as_secs() >= UNDO_ARCHIVE_SECS {
+            app.chat.undo_archive = None;
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                kit::label(
+                    ui,
+                    kit::txt(
+                        format!("Archived “{}”", kit::one_line(&title, 28)),
+                        12.0,
+                        Weight::Regular,
+                        kit::col(t.alias.label[2]),
+                    ),
+                );
+                if kit::button(ui, "Undo", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                    app.chat.undo_archive = None;
+                    app.send(UiCommand::SendRequest(Request::UnarchiveSession { session_id: id }));
+                    app.send(UiCommand::SendRequest(Request::ListSessions));
+                }
+            });
+        }
+    }
+}
+
+fn archived_view(app: &mut App, ui: &mut egui::Ui) {
+    let t = app.theme;
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        kit::label(ui, kit::txt("Archived", 12.0, Weight::Medium, kit::col(t.alias.label[2])));
+    });
+    if app.chat.archived_rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            kit::label(ui, kit::txt("Nothing archived.", 12.0, Weight::Regular, kit::col(t.alias.label[3])));
+        });
+        return;
+    }
+    let mut restore = None;
+    for row in &app.chat.archived_rows {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            kit::label(
+                ui,
+                kit::txt(kit::one_line(&row.title, 30), 13.0, Weight::Regular, kit::col(t.alias.label[1])),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::button(ui, "Unarchive", kit::Variant::Outline, kit::Size::Sm).clicked() {
+                    restore = Some(row.id);
+                }
+            });
+        });
+    }
+    if let Some(id) = restore {
+        app.chat.archived_rows.retain(|r| r.id != id);
+        app.send(UiCommand::SendRequest(Request::UnarchiveSession { session_id: id }));
+        app.send(UiCommand::SendRequest(Request::ListSessions));
+    }
+}
+
+/// Pin a session at the end of the pinned list, or unpin it.
+fn toggle_pin(pinned: &mut Vec<u64>, id: u64) {
+    if let Some(at) = pinned.iter().position(|p| *p == id) {
+        pinned.remove(at);
+    } else {
+        pinned.push(id);
     }
 }
 
@@ -478,6 +565,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                     .chat
                     .sessions
                     .iter()
+                    .filter(|s| s.child_of.is_none())
                     .map(|s| (s.id, s.title.clone()))
                     .collect();
                 let active = app.chat.session_id;
@@ -590,7 +678,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 kit::label(
                     ui,
                     kit::txt(
-                        format!("{}", app.chat.sessions.len()),
+                        format!("{}", app.chat.sessions.iter().filter(|s| s.child_of.is_none()).count()),
                         12.0,
                         Weight::Regular,
                         kit::col(t.alias.label[3]),
@@ -623,17 +711,42 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
     }
 
     let query = app.chat.search_query.trim().to_lowercase();
+    let matches = |s: &protocol::SessionMeta| {
+        query.is_empty()
+            || s.title.to_lowercase().contains(&query)
+            || app.chat.search_hits.iter().any(|h| h.id == s.id)
+    };
+    // Delegated agents nest under the session that started them (port plan
+    // 4.1): shown while that session or one of them is open, while one is
+    // running, and when a search finds one.
+    let mut nested: std::collections::HashMap<u64, Vec<(u64, String, i64, String)>> =
+        std::collections::HashMap::new();
+    for s in &app.chat.sessions {
+        let Some(c) = &s.child_of else { continue };
+        let family_open = app.chat.session_id == c.session_id
+            || app.child_of(app.chat.session_id).is_some_and(|a| a.session_id == c.session_id);
+        let shown = if query.is_empty() {
+            family_open || app.chat.running_sessions.contains(&s.id)
+        } else {
+            matches(s)
+        };
+        if shown {
+            nested.entry(c.session_id).or_default().push((
+                s.id,
+                s.title.clone(),
+                s.updated_at.max(s.created_at),
+                String::new(),
+            ));
+        }
+    }
+    for kids in nested.values_mut() {
+        kids.sort_by_key(|k| k.0);
+    }
     let rows: Vec<(u64, String, i64, String)> = app
         .chat
         .sessions
         .iter()
-        .filter(|s| {
-            if query.is_empty() {
-                return true;
-            }
-            s.title.to_lowercase().contains(&query)
-                || app.chat.search_hits.iter().any(|h| h.id == s.id)
-        })
+        .filter(|s| s.child_of.is_none() && (matches(s) || nested.contains_key(&s.id)))
         .map(|s| {
             // A row that only matched on content shows the line it matched
             // on; a title match needs no explaining.
@@ -648,22 +761,30 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             (s.id, s.title.clone(), s.updated_at.max(s.created_at), snippet)
         })
         .collect();
+    // Pinned rows leave their group and sit above every group, in pin
+    // order (port plan 6.3). A pin whose session is gone is ignored, not
+    // pruned: the list is the user's and the session may only be archived.
+    let (pinned_rows, rows): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|r| app.pinned_sessions.contains(&r.0));
+    let mut pinned_rows = pinned_rows;
+    pinned_rows.sort_by_key(|r| app.pinned_sessions.iter().position(|p| *p == r.0));
     let active_id = app.chat.session_id;
     let grouped = app.workspaces.grouped && !app.workspaces.rows.is_empty();
     let by_updated = app.workspaces.by_updated;
     let pending = app.chat.pending_delete;
-    let allow_delete = rows.len() > 1;
+    let allow_delete = rows.len() + pinned_rows.len() > 1;
     let mut action: Option<RowAction> = None;
     // The rows actually drawn, top to bottom: what a Shift+click ranges over
     // and what the selection may hold.
     let mut listed: Vec<u64> = Vec::new();
 
+    archive_rows(app, ui);
     let scroll_rect = ui.available_rect_before_wrap();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            if rows.is_empty() {
+            if rows.is_empty() && pinned_rows.is_empty() {
                 kit::label(
                     ui,
                     kit::txt(
@@ -717,8 +838,41 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                         );
                     });
                 }
+                // Not `listed`: a selection acts on whole sessions, and an
+                // agent's goes with its parent.
+                for (kid, title, updated, _) in nested.get(id).into_iter().flatten() {
+                    let dot = row_dot(app, *kid);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        draw_row(
+                            app,
+                            ui,
+                            *kid,
+                            title,
+                            *updated,
+                            dot,
+                            *kid == active_id,
+                            false,
+                            false,
+                            &mut |a| *action = Some(a),
+                        );
+                    });
+                }
             };
 
+            if !pinned_rows.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    kit::label(
+                        ui,
+                        kit::txt("Pinned", 12.0, Weight::Medium, kit::col(t.alias.label[2])),
+                    );
+                });
+                for row in &pinned_rows {
+                    session_row(app, ui, row, &mut listed, &mut action);
+                }
+                ui.add_space(6.0);
+            }
             if grouped {
                 // The projection is the backend's, order included; the only
                 // thing decided here is what is folded shut.
@@ -807,6 +961,9 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                     session_row(app, ui, row, &mut listed, &mut action);
                 }
             }
+            if app.chat.show_archived {
+                archived_view(app, ui);
+            }
             ui.add_space(20.0);
         });
     app.chat.selection.retain_listed(&listed);
@@ -816,13 +973,23 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
 
     // The row menu is an overlay so it can spill past the column.
     if let Some((id, rect)) = app.chat.row_menu {
+        let pinned = app.pinned_sessions.contains(&id);
         let items = vec![
             kit::MenuItem::new("Open"),
             kit::MenuItem::new("Rename"),
+            kit::MenuItem::new(if pinned { "Unpin" } else { "Pin to top" }),
+            kit::MenuItem::new("Mark as unread"),
             kit::MenuItem::new("Fork session")
                 .detail("Copy the completed turns into a new session"),
-            kit::MenuItem::new("Archive session").detail("Hides the row; the log stays on disk"),
+            if has_live_work(app, id) {
+                kit::MenuItem::new("Archive and stop")
+                    .detail("Ends its running turn, jobs and reminders, then hides the row")
+            } else {
+                kit::MenuItem::new("Archive session").detail("Hides the row; the log stays on disk")
+            },
             kit::MenuItem::new("Copy title"),
+            kit::MenuItem::new("Copy session ID"),
+            kit::MenuItem::new("Move to folder…").detail("Work in another folder from the next turn"),
             kit::MenuItem::new("Export log…").detail("Save the session's event log as JSONL"),
             kit::MenuItem::new("Delete session")
                 .danger(true)
@@ -841,9 +1008,29 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
         match picked {
             Some(0) => action = Some(RowAction::Switch(id)),
             Some(1) => action = Some(RowAction::Rename(id)),
-            Some(2) => action = Some(RowAction::Fork(id)),
-            Some(3) => action = Some(RowAction::Archive(id)),
-            Some(4) => {
+            Some(2) => {
+                toggle_pin(&mut app.pinned_sessions, id);
+                app.persist_settings();
+            }
+            // Only meaningful for a session not on screen: the open one is
+            // read as it is drawn.
+            Some(3) => {
+                if id != app.chat.session_id {
+                    app.chat.unseen_sessions.insert(id);
+                }
+            }
+            Some(4) => action = Some(RowAction::Fork(id)),
+            Some(5) => action = Some(RowAction::Archive(id)),
+            Some(7) => ui.ctx().output_mut(|o| o.copied_text = id.to_string()),
+            // Port plan 3.2: the backend refuses a running session or a
+            // folder that is not there, and says so in the log.
+            Some(8) => {
+                app.chat.row_menu = None;
+                if let Some(cwd) = rfd::FileDialog::new().pick_folder() {
+                    app.send(UiCommand::SendRequest(protocol::Request::SetSessionFolder { session_id: id, cwd }));
+                }
+            }
+            Some(6) => {
                 if let Some(s) = app.chat.sessions.iter().find(|s| s.id == id) {
                     let title = s.title.clone();
                     ui.ctx().output_mut(|o| o.copied_text = title);
@@ -852,7 +1039,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             // Export (harness §3.5): the log *is* the export format, and the
             // frontend shares the machine with it, so this is a file copy
             // through the OS save dialog — no request needed.
-            Some(5) => {
+            Some(9) => {
                 app.chat.row_menu = None;
                 let src = sica_core::paths::sessions_dir().join(format!("{id}.jsonl"));
                 if !src.is_file() {
@@ -868,7 +1055,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                     }
                 }
             }
-            Some(6) => action = Some(RowAction::Arm(id)),
+            Some(10) => action = Some(RowAction::Arm(id)),
             _ => {}
         }
         if !open {
@@ -935,6 +1122,7 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
                 .detail("The order Move up / Move down sets, kept by the backend")
                 .checked(!by_updated),
             kit::MenuItem::new("Add workspace…").sep_above(true),
+            kit::MenuItem::new("Show archived").checked(app.chat.show_archived).sep_above(true),
         ];
         let mut open = true;
         let picked = kit::menu(
@@ -952,6 +1140,13 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             Some(2) => ws_action = Some(WsAction::ByUpdated(true)),
             Some(3) => ws_action = Some(WsAction::ByUpdated(false)),
             Some(4) => ws_action = Some(WsAction::Add),
+            Some(5) => {
+                app.chat.show_archived = !app.chat.show_archived;
+                if app.chat.show_archived {
+                    app.send(UiCommand::SendRequest(Request::ListArchivedSessions));
+                }
+                app.workspaces.view_menu = None;
+            }
             _ => {}
         }
         if !open {
@@ -1006,11 +1201,18 @@ fn session_region(app: &mut App, ui: &mut egui::Ui, collapsed: bool) {
             // the list is refreshed so the row carries its real title.
             app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
                 session_id: id,
+                before_seq: None,
             }));
             app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
         }
         Some(RowAction::Archive(id)) => {
-            app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id });
+            let title = app.chat.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
+            if has_live_work(app, id) {
+                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: true });
+            } else {
+                app.remove_sessions(&[id], |session_id| Request::ArchiveSession { session_id, stop: false });
+            }
+            app.chat.undo_archive = Some((id, title, std::time::Instant::now()));
         }
         Some(RowAction::Toggle(id)) => {
             app.chat.row_menu = None;
@@ -1231,9 +1433,11 @@ fn group_row(
         )),
         (None, _) => resp.on_hover_text("Sessions whose folder is not a registered workspace"),
     };
-    if resp.clicked() {
-        if let Some(wid) = group.id {
+    if let Some(wid) = group.id {
+        if resp.clicked() {
             on_action(WsAction::Toggle(wid));
+        } else if resp.secondary_clicked() {
+            on_action(WsAction::Menu(wid, super::chat::pointer_anchor(&resp)));
         }
     }
 }
@@ -1579,10 +1783,12 @@ fn rename_row(app: &mut App, ui: &mut egui::Ui, id: u64, on_action: &mut dyn FnM
 /// Status precedence (§4.1): waiting on a human → running → completed while
 /// away → nothing at all.
 fn row_dot(app: &App, id: u64) -> Option<DotState> {
-    if app.chat.waiting_sessions.contains(&id) {
+    if app.chat.waiting_sessions.contains_key(&id) {
         Some(DotState::Warning)
     } else if app.chat.running_sessions.contains(&id) {
         Some(DotState::Ongoing)
+    } else if app.chat.failed_sessions.contains(&id) {
+        Some(DotState::Error)
     } else if app.chat.unseen_sessions.contains(&id) {
         Some(DotState::Done)
     } else {
@@ -1685,8 +1891,10 @@ fn draw_row(
         return;
     }
 
-    // Title + relative time.
-    let time_text = relative_time(created_at);
+    // Title + relative time — or, while the session waits on a person,
+    // what it waits for (port plan 6.3), which is the more urgent fact.
+    let waiting = app.chat.waiting_sessions.get(&id).copied();
+    let time_text = waiting.map(str::to_string).unwrap_or_else(|| relative_time(created_at));
     let time_font = kit::font(12.0, Weight::Regular);
     let time_w = ui
         .fonts(|f| f.layout_no_wrap(time_text.clone(), time_font.clone(), egui::Color32::WHITE))
@@ -1741,7 +1949,7 @@ fn draw_row(
             Align2::RIGHT_CENTER,
             &time_text,
             time_font,
-            kit::col(t.alias.label[2]),
+            if waiting.is_some() { kit::col(t.alias.warn) } else { kit::col(t.alias.label[2]) },
         );
         // The non-interactive alarm (UI §6.10): the session holds an
         // active reminder. It says the list is non-empty, not that a live
@@ -1759,6 +1967,11 @@ fn draw_row(
         }
     }
 
+    // The same menu as ⋯, under the same rule: a selection has its own bar.
+    if resp.secondary_clicked() && allow_delete && !selecting {
+        on_action(RowAction::Menu(id, super::chat::pointer_anchor(&resp)));
+        return;
+    }
     if resp.clicked() {
         on_action(if modifiers.shift {
             RowAction::Extend(id)
@@ -2022,6 +2235,23 @@ mod tests {
 
     /// A real `App` drawn by real frames with real pointer events. What it
     /// asks the backend for lands in `cmds`.
+    /// Port plan 4.1: an agent's session sits under its parent, only while
+    /// that family is open, and is never counted as a session of its own.
+    #[test]
+    fn an_agents_row_shows_while_its_parent_is_open() {
+        let mut h = Harness::new(&["Parent", "Other", "agent-1: count"]);
+        h.app.chat.sessions[2].child_of =
+            Some(protocol::ChildOf { session_id: 1, name: "agent-1".into(), call_seq: 4 });
+        h.frame(Vec::new());
+        assert!(h.find("agent-1: count").is_some());
+        h.app.chat.session_id = 2;
+        h.frame(Vec::new());
+        assert!(h.find("agent-1: count").is_none());
+        h.app.chat.running_sessions.insert(3);
+        h.frame(Vec::new());
+        assert!(h.find("agent-1: count").is_some(), "a running agent is always in view");
+    }
+
     struct Harness {
         ctx:       egui::Context,
         app:       App,
@@ -2048,6 +2278,7 @@ mod tests {
                     updated_at: 0,
                     cwd: None,
                     scheduled: false,
+                    child_of: None,
                 })
                 .collect();
             let mut h = Self {
@@ -2081,9 +2312,13 @@ mod tests {
         }
 
         fn click(&mut self, at: Pos2) {
+            self.click_with(at, PointerButton::Primary);
+        }
+
+        fn click_with(&mut self, at: Pos2, button: PointerButton) {
             let button = |pressed| Event::PointerButton {
                 pos: at,
-                button: PointerButton::Primary,
+                button,
                 pressed,
                 modifiers: self.modifiers,
             };
@@ -2153,7 +2388,7 @@ mod tests {
             while let Ok(cmd) = self.cmds.try_recv() {
                 if let UiCommand::SendRequest(r) = cmd {
                     let r = format!("{r:?}");
-                    let wanted = ["NewSession", "ArchiveSession", "DeleteSession", "LoadSession", "InterruptTurn"];
+                    let wanted = ["ScheduledTaskAction", "NewSession", "ArchiveSession", "DeleteSession", "LoadSession", "InterruptTurn"];
                     if wanted.iter().any(|w| r.starts_with(w)) {
                         out.push(r);
                     }
@@ -2161,6 +2396,162 @@ mod tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn a_right_click_opens_the_row_menu_at_the_pointer() {
+        let mut h = Harness::new(&["alpha", "beta"]);
+        let at = h.text("beta").center();
+        h.click_with(at, PointerButton::Secondary);
+        assert_eq!(h.app.chat.row_menu.map(|(id, _)| id), Some(2));
+        assert_eq!(h.app.chat.session_id, 1, "it does not open the session");
+        assert!(h.text("Rename").min.y > at.y);
+        h.click_text("Rename");
+        assert_eq!(h.app.chat.renaming, Some(2));
+    }
+
+    /// Port plan 6.4, drawn: what each mode leaves on screen of one finished
+    /// turn and of one that failed.
+    #[test]
+    fn each_work_details_mode_shows_what_it_says() {
+        use crate::app::{ToolChip, Turn};
+        use crate::ui::chat::WorkDetails;
+        let mut h = Harness::new(&["alpha"]);
+        let turn = |reason: &str| {
+            let mut t = Turn::new(1, 1);
+            t.user = "go".into();
+            t.assistant = "All done.".into();
+            t.finished = true;
+            t.finish_reason = Some(reason.into());
+            t.tool_chips.push(ToolChip {
+                finished: true,
+                args_preview: "read-file 'a.rs'".into(),
+                output: "the body".into(),
+                ..ToolChip::named("read-file")
+            });
+            t
+        };
+        for (mode, header, row, body) in [
+            (WorkDetails::Compact, true, false, false),
+            (WorkDetails::Standard, true, false, false),
+            (WorkDetails::Detailed, false, true, false),
+            (WorkDetails::Verbose, false, true, true),
+        ] {
+            h.app.work_details = mode;
+            h.app.chat.turns = vec![turn("stop")];
+            h.frame(Vec::new());
+            h.frame(Vec::new());
+            assert_eq!(h.find("1 read").is_some(), header, "{mode:?} header");
+            assert_eq!(h.find("a.rs").is_some(), row, "{mode:?} row");
+            assert_eq!(h.find("the body").is_some(), body, "{mode:?} body");
+        }
+        h.app.work_details = WorkDetails::Compact;
+        h.app.chat.turns = vec![turn("stop"), turn("error")];
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.find("Failed · 1 read").is_some());
+        assert!(h.find("a.rs").is_some(), "a failed turn starts open");
+        // The header of the finished one opens it.
+        h.app.chat.turns.pop();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.find("a.rs").is_none());
+        h.click_text("1 read");
+        assert!(h.find("a.rs").is_some());
+    }
+
+    /// Port plan Wave 5: the buttons of Settings › Scheduled tasks name the
+    /// task and the revision they were drawn from, and Delete asks first.
+    #[test]
+    fn a_scheduled_task_is_paused_run_and_deleted_from_settings() {
+        use protocol::{ScheduledTask, TaskStatus, TaskTarget};
+        let mut h = Harness::new(&["alpha"]);
+        h.app.be_state.running = true;
+        h.app.settings_open = true;
+        h.app.settings_tab = crate::app::SettingsTab::Tasks;
+        h.app.scheduled_tasks = vec![ScheduledTask {
+            id: 3,
+            rev: 5,
+            title: "Tickets".into(),
+            prompt: "Summarise them.".into(),
+            rrule: "DTSTART:20260105T090000Z\nRRULE:FREQ=DAILY".into(),
+            target: TaskTarget::New,
+            cwd: "C:/w".into(),
+            status: TaskStatus::Active,
+            next_at: Some(i64::from(u32::MAX)),
+            run_now: false,
+            last: None,
+            problem: None,
+        }];
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.requests();
+        assert!(h.find("Every day at 09:00 (UTC) · to a new session each time").is_some());
+        h.click_text("Pause");
+        h.click_text("Run now");
+        h.click_text("Delete");
+        assert_eq!(
+            h.requests(),
+            [
+                "ScheduledTaskAction { id: 3, rev: 5, action: Pause }",
+                "ScheduledTaskAction { id: 3, rev: 5, action: RunNow }",
+            ]
+        );
+        h.click_text("Delete this task");
+        assert_eq!(h.requests(), ["ScheduledTaskAction { id: 3, rev: 5, action: Delete }"]);
+    }
+
+    /// A control wider than its half of the row used to widen the panel past
+    /// the column its header and rules are drawn in.
+    #[test]
+    fn every_settings_page_keeps_the_panels_width() {
+        use crate::app::SettingsTab::*;
+        let mut h = Harness::new(&["alpha"]);
+        h.app.settings_open = true;
+        for tab in [General, Models, Skills, Agents, Memory, Integrations, Tasks, Issues, Diagnostics] {
+            h.app.settings_tab = tab;
+            for _ in 0..4 {
+                h.frame(Vec::new());
+            }
+            let panel = h.ctx.memory(|m| m.area_rect(egui::Id::new("settings_panel"))).unwrap();
+            assert!(panel.width() < 802.0, "{tab:?} is {} wide", panel.width());
+        }
+    }
+
+    /// The tab bar used to take the page's whole height, which left its
+    /// content below the fold.
+    #[test]
+    fn the_harness_limits_are_on_the_page_they_belong_to() {
+        let mut h = Harness::new(&["alpha"]);
+        h.app.settings_open = true;
+        h.app.settings_tab = crate::app::SettingsTab::Skills;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.click_text("Harness");
+        let bar = h.text("Harness");
+        let first = h.text("Tool steps per turn");
+        assert!(first.min.y - bar.max.y < 120.0, "{bar:?} {first:?}");
+    }
+
+    #[test]
+    fn a_question_that_closes_hands_back_what_was_typed() {
+        let mut h = Harness::new(&["alpha"]);
+        h.app.pending_question = Some(crate::app::PendingQuestion {
+            id: 1,
+            session_id: 1,
+            question: "Which one?".into(),
+            detail: None,
+            options: Vec::new(),
+            multi: false,
+            picked: Vec::new(),
+            draft: "the second".into(),
+            plan_review: false,
+        });
+        h.app.retire_question(2);
+        assert!(h.app.pending_question.is_some(), "another session's turn");
+        h.app.retire_question(1);
+        assert!(h.app.pending_question.is_none());
+        assert_eq!(h.app.chat.draft, "the second");
     }
 
     #[test]
@@ -2183,7 +2574,7 @@ mod tests {
         h.click_text("Archive");
         assert_eq!(
             h.requests(),
-            ["ArchiveSession { session_id: 2 }", "ArchiveSession { session_id: 3 }"]
+            ["ArchiveSession { session_id: 2, stop: false }", "ArchiveSession { session_id: 3, stop: false }"]
         );
         assert_eq!(h.listed(), [1]);
         assert!(h.selected().is_empty());
@@ -2226,8 +2617,8 @@ mod tests {
         assert_eq!(
             h.requests(),
             [
-                "ArchiveSession { session_id: 1 }",
-                "ArchiveSession { session_id: 2 }",
+                "ArchiveSession { session_id: 1, stop: false }",
+                "ArchiveSession { session_id: 2, stop: false }",
                 "LoadSession { session_id: 3 }",
             ]
         );
@@ -2266,7 +2657,7 @@ mod tests {
     }
 
     /// Esc is consumed: it clears the selection, and the running turn the
-    /// composer would have interrupted keeps going. The third Esc shows that
+    /// composer would have interrupted keeps going. The last two show that
     /// the composer was listening.
     #[test]
     fn esc_clears_the_selection_and_nothing_else() {
@@ -2283,6 +2674,10 @@ mod tests {
         assert!(h.selected().is_empty());
         assert!(h.requests().is_empty(), "no turn was interrupted");
 
+        // A stop takes two presses within half a second (port plan 6.1):
+        // the third Esc only arms it, the fourth stops.
+        h.escape();
+        assert!(h.requests().is_empty(), "one Esc does not stop a turn");
         h.escape();
         assert_eq!(h.requests(), ["InterruptTurn { session_id: 1 }"]);
     }
@@ -2406,6 +2801,15 @@ mod tests {
         s.toggle(2);
         assert_eq!(s.take(), [1, 2]);
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn pinning_twice_unpins_and_keeps_the_others_in_order() {
+        let mut pinned = vec![4, 9];
+        toggle_pin(&mut pinned, 7);
+        assert_eq!(pinned, vec![4, 9, 7]);
+        toggle_pin(&mut pinned, 9);
+        assert_eq!(pinned, vec![4, 7]);
     }
 
     #[test]

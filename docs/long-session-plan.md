@@ -52,6 +52,8 @@ decision the code cannot explain. Two rules specific to this plan:
 
 ### A1. The previous checkpoint is folded whole
 
+**Shipped (2026-12-18)** as `compact::fold_request` and `is_checkpoint`.
+
 In `compact::summarize_fold`, exempt a folded message that starts with
 `SUMMARY_PREFIX` from the `MAX_EXCERPT_CHARS` cut; it is already capped at
 `MAX_SUMMARY_CHARS` (8 000) by `clean`. The directive's "consolidate an
@@ -60,6 +62,9 @@ front of the summariser. Test: a fold containing an 8 000-char summary
 reaches the request intact while a 200 KB tool result is still excerpted.
 
 ### A2. The trimmer never drops the summary and never orphans a pair
+
+**Shipped (2026-12-18).** The trimmer also computes each message's cost
+once; it was quadratic.
 
 In `context::trim_to_budget`:
 
@@ -77,6 +82,9 @@ Tests: the summary survives a trim to a budget that only fits system +
 summary + last message; a native pair is never split.
 
 ### A3. The todo list survives compaction
+
+**Shipped (2026-12-18)** as `chat::reattach_todos`, with dsh's stale-todo
+reminder on top (port plan 2.4).
 
 Two changes:
 
@@ -105,6 +113,10 @@ missing heading so a model that cannot follow the directive is visible.
 ## Wave B — a stable prefix across turns (M × 2)
 
 ### B1. Split the runtime context into a stable snapshot and a clock line
+
+**Superseded and shipped (2026-12-18)** by dsh's simpler design, port plan
+2.1: one snapshot, appended on change, its clock refreshed every ten
+minutes. There is no separate `Clock` source.
 
 Today one `ContextInjected { RuntimeContext }` carries cwd, OS, model,
 permission, plan state, local time and elapsed time, and is `Replace`d in
@@ -181,6 +193,10 @@ excluded from children via `control::CHILD_EXCLUDED`):
   `SessionDump.notes` field).
 
 ### C2. Restart brief
+
+**Shipped (2026-12-18)** as `backend::repair` (port plan 2.5): the turn
+closes as `interrupted`, not `restart`, and the brief does not yet carry
+C1's notes block, which does not exist.
 
 At `ChatHub::new_loaded`, for each session whose log ends inside a turn
 (a `TurnStart` without its `TurnEnd`):

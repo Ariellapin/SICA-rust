@@ -342,6 +342,16 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                         );
                     });
                     ui.horizontal(|ui| {
+                        label_cell(ui, &t, "Handoff sum");
+                        ui.checkbox(&mut cfg.compact_handoff, "").on_hover_text(
+                            "Ask the summariser for dsh's short handoff \
+                             summary instead of the eight headed sections. \
+                             For comparing which one keeps early facts \
+                             through two compactions on this model. Takes \
+                             effect on next Connect.",
+                        );
+                    });
+                    ui.horizontal(|ui| {
                         label_cell(ui, &t, "Retry always");
                         ui.checkbox(&mut cfg.retry_always, "").on_hover_text(
                             "Retry every request failure up to the budget, \

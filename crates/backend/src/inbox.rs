@@ -35,8 +35,10 @@ pub enum Inbound {
     /// user is redirecting the agent rather than waiting for it.
     Steer { text: String },
     /// Non-user context for the next hop. Model-visible, never attributed
-    /// to the user: a finished background job, a goal round.
-    Inject { content: String, source: ContextSource },
+    /// to the user: a finished background job, a goal round. With `wake`
+    /// it is reason enough to start a turn when none is running: work the
+    /// model started and then ended its turn on (dsh port plan D1).
+    Inject { content: String, source: ContextSource, wake: bool },
 }
 
 impl Inbound {
@@ -122,6 +124,17 @@ impl Inbox {
         }
     }
 
+    /// Put a claimed followup back at the head of the queue (dsh port plan
+    /// 2.8, dsh's "returned input"): the turn it was claimed for never
+    /// sent a request, so it is still the next thing the person wants run.
+    pub async fn return_followup(&self, session_id: u64, text: String, images: Vec<UserImage>) -> Vec<QueuedDump> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = self.queues.lock().await;
+        let q = g.entry(session_id).or_default();
+        q.push_front(Queued { id, item: Inbound::Followup { text, images } });
+        dump(q)
+    }
+
     /// Rewrite a waiting followup. `false` means the id named nothing — the
     /// loop claimed it first, or it was already removed.
     pub async fn edit(&self, session_id: u64, id: u64, text: String) -> bool {
@@ -146,6 +159,28 @@ impl Inbox {
             .iter()
             .position(|e| e.id == id && matches!(e.item, Inbound::Followup { .. }))?;
         q.remove(pos).map(|e| e.item)
+    }
+
+    /// Take back injected context that has not reached the model yet: a
+    /// job's completion notice once `job-output` has shown the model the
+    /// same end. Returns how many items were taken.
+    pub async fn withdraw_inject(
+        &self,
+        session_id: u64,
+        matches: impl Fn(&str, &ContextSource) -> bool,
+    ) -> usize {
+        let mut g = self.queues.lock().await;
+        let Some(q) = g.get_mut(&session_id) else { return 0 };
+        let before = q.len();
+        q.retain(|e| !matches!(&e.item, Inbound::Inject { content, source, .. } if matches(content, source)));
+        before - q.len()
+    }
+
+    /// Whether something waits that may start a turn of its own.
+    pub async fn has_wake(&self, session_id: u64) -> bool {
+        let g = self.queues.lock().await;
+        g.get(&session_id)
+            .is_some_and(|q| q.iter().any(|e| matches!(e.item, Inbound::Inject { wake: true, .. })))
     }
 
     /// The followups waiting for this session, in run order.
@@ -199,6 +234,18 @@ mod tests {
         assert_eq!(inbox.queued(1).await, 1);
         assert_eq!(inbox.take_followup(1).await.unwrap().0, "second");
         assert!(inbox.take_followup(1).await.is_none());
+    }
+
+    /// Port plan 2.8: a followup whose turn never started goes back in
+    /// front of the ones that queued after it.
+    #[tokio::test]
+    async fn a_returned_followup_runs_next() {
+        let inbox = Inbox::new();
+        inbox.push(1, followup("first")).await;
+        inbox.push(1, followup("second")).await;
+        let (text, images) = inbox.take_followup(1).await.unwrap();
+        assert_eq!(inbox.return_followup(1, text, images).await.len(), 2);
+        assert_eq!(inbox.take_followup(1).await.unwrap().0, "first");
     }
 
     /// The dock addresses rows by id, so an id has to keep naming the same
@@ -268,6 +315,7 @@ mod tests {
             Inbound::Inject {
                 content: "job cli-1 finished".into(),
                 source: ContextSource::ToolNotice,
+                wake: false,
             },
         )
         .await;
@@ -279,6 +327,29 @@ mod tests {
         // The queued user message is still waiting for its own turn.
         assert_eq!(inbox.queued(1).await, 1);
         assert!(inbox.drain_mid_turn(1).await.is_empty(), "drained items do not repeat");
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_job_notice_never_reaches_the_turn() {
+        let inbox = Inbox::new();
+        let notice = |id: &str| Inbound::Inject {
+            content: format!("Background job `{id}` (cli) exited 0. Command: x"),
+            source:  ContextSource::JobNotice,
+                wake: false,
+        };
+        inbox.push(1, notice("cli-1")).await;
+        inbox.push(1, notice("cli-12")).await;
+        inbox.push(1, followup("still mine")).await;
+        let is = |id: &'static str| {
+            move |c: &str, s: &ContextSource| {
+                matches!(s, ContextSource::JobNotice) && c.starts_with(&format!("Background job `{id}` "))
+            }
+        };
+        assert_eq!(inbox.withdraw_inject(1, is("cli-1")).await, 1, "not cli-12");
+        assert_eq!(inbox.withdraw_inject(2, is("cli-12")).await, 0, "another session's");
+        let left = inbox.drain_mid_turn(1).await;
+        assert!(matches!(&left[..], [Inbound::Inject { content, .. }] if content.contains("cli-12")));
+        assert_eq!(inbox.queued(1).await, 1, "a user message is never withdrawn");
     }
 
     #[tokio::test]
@@ -299,7 +370,8 @@ mod tests {
         assert_eq!(
             Inbound::Inject {
                 content: "x".into(),
-                source: ContextSource::ToolNotice
+                source: ContextSource::ToolNotice,
+                wake: false,
             }
             .accepted(),
             "injected"

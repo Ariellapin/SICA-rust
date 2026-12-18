@@ -36,6 +36,8 @@ pub const CHILD_EXCLUDED: &[&str] = &[
     crate::team::AGENT_TEAM_NAME,
     crate::delegate::SUBAGENT_NAME,
     crate::delegate::SUBAGENT_FORK_NAME,
+    crate::delegate::SEND_MESSAGE_NAME,
+    crate::delegate::LIST_AGENTS_NAME,
     crate::ralph::RALPH_NAME,
     crate::workflow::WORKFLOW_NAME,
     ASK_USER_NAME,
@@ -106,6 +108,7 @@ pub fn is_control_skill(name: &str) -> bool {
         || name == EXIT_PLAN_MODE_NAME
         || crate::goal::is_goal_skill(name)
         || is_schedule_skill(name)
+        || crate::tasks::is_task_skill(name)
         || crate::remember::is_memory_skill(name)
         || name == crate::dialect::SET_DIALECT_NAME
 }
@@ -157,15 +160,13 @@ pub fn array_arg(v: &Value) -> Option<Vec<Value>> {
 /// `{content, status}` with `status ∈ pending | in_progress | completed`,
 /// sent either as a real array or as its JSON text (see [`array_arg`]).
 /// The list replaces the previous one wholesale — the model sends the whole
-/// list every time. Rules: trimmed non-empty content, no duplicates, at most
-/// one `in_progress` (parallel tracks are future work).
+/// list every time; an empty list clears it (the stale-todo reminder offers
+/// that when tracking stopped paying). Rules: trimmed non-empty content, no
+/// duplicates, at most one `in_progress` (parallel tracks are future work).
 pub fn parse_todo_items(raw: &Value) -> Result<Vec<protocol::TodoItem>, String> {
     let arr = array_arg(raw)
         .ok_or_else(|| "`items` must be a JSON array of {content, status}".to_string())?;
     let arr = &arr;
-    if arr.is_empty() {
-        return Err("`items` must not be empty — send the whole list each time".into());
-    }
     if arr.len() > 50 {
         return Err(format!("too many items ({}) — keep the list under 50", arr.len()));
     }
@@ -197,6 +198,45 @@ pub fn parse_todo_items(raw: &Value) -> Result<Vec<protocol::TodoItem>, String> 
         return Err("at most one item may be `in_progress` — finish or park the other first".into());
     }
     Ok(out)
+}
+
+/// Assistant messages an open todo list may go unchanged before the
+/// harness reminds the model of it (dsh port plan 2.4). dsh's default is
+/// 64 steps with no hop cap; a turn here is at most 12 hops, so a list
+/// should be looked at about once a turn.
+pub const TODO_REMINDER_AFTER: u32 = 10;
+
+/// dsh's reminder guidance (`packages/todo/tool-todo/src/reminder.ts`),
+/// with this harness's tool and argument names.
+pub const TODO_REMINDER_GUIDANCE: &str = "An open task list has remained unchanged while the \
+     work continued. Reconcile it with actual progress before proceeding when the list is \
+     still useful. Invoke `todo-write` with `items` set to the entire replacement array: \
+     move finished work to `completed` as soon as it finishes, mark work currently underway \
+     `in_progress`, and leave later work `pending`. Rebuild the array when its items no \
+     longer match the task. If tracking adds no value, clear the recorded list with \
+     `items: []`. Keep this maintenance note out of the response to the user.";
+
+/// What re-attaches the list after a compaction folded the conversation
+/// that wrote it (long-session plan A3).
+pub const TODO_REATTACH_HEADER: &str =
+    "The task list you were keeping, re-attached after the conversation was summarised:";
+
+/// The list as the model reads it: one numbered line per item.
+pub fn render_todo_lines(items: &[protocol::TodoItem]) -> String {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let content = serde_json::to_string(&t.content).unwrap_or_else(|_| t.content.clone());
+            format!("{}. [{}] {content}", i + 1, t.status.label())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The stale-todo reminder.
+pub fn todo_reminder(items: &[protocol::TodoItem]) -> String {
+    format!("{TODO_REMINDER_GUIDANCE}\n\nCurrent todo list:\n{}", render_todo_lines(items))
 }
 
 fn unreachable(name: &str) -> SkillOutcome {
@@ -278,7 +318,7 @@ mod tests {
         let s = |t: &str| parse_todo_items(&Value::String(t.into()));
         assert!(s("not json").is_err());
         assert!(s(r#"{"content": "a"}"#).is_err());
-        assert!(s("[]").is_err());
+        assert_eq!(s("[]"), Ok(Vec::new()), "an empty list clears it");
         assert!(s(r#"[{"content": "", "status": "pending"}]"#).is_err());
         assert!(s(r#"[{"content": "a", "status": "later"}]"#).is_err());
         assert!(

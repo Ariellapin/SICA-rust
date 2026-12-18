@@ -1,2 +1,2 @@
-description = "a second unreadable call, after calls that did parse, gets its own syntax correction instead of ending the turn as bad-call"
+description = "two unreadable calls in a row get a silent resample and then a correction, and a call that parses renews both, so a second such pair does not end the turn as bad-call"
 window = 32768

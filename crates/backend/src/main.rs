@@ -25,6 +25,7 @@ mod jobs_bridge;
 mod ipc;
 mod memory_keeper;
 mod parent_watch;
+mod repair;
 mod sessions_store;
 mod title_gen;
 mod trajectory;
@@ -255,6 +256,15 @@ async fn run(args: Args) -> Result<()> {
     skill_registry.register(Arc::new(agents::EditFile::new(cwd.clone())));
     skill_registry.register(Arc::new(agents::Glob::new(cwd.clone())));
     skill_registry.register(Arc::new(agents::Grep::new(cwd.clone())));
+    // `apply-patch` (port plan 1.12) is opt-in on `skills/apply-patch.md`
+    // until `model-eval` shows the local model writes the format reliably
+    // (decision D4); off, it costs no catalogue tokens.
+    if let Err(e) = agents::patch::seed_default(&skills_path) {
+        warn!(error = %e, dir = %skills_path.display(), "seed apply-patch.md.off failed");
+    }
+    if skills_path.join(format!("{}.md", agents::patch::APPLY_PATCH_DOC_STEM)).exists() {
+        skill_registry.register(Arc::new(agents::ApplyPatch::new(cwd.clone())));
+    }
     // The web tools (guide §13.3). `web-search` registers whether or
     // not a key is configured: a tool that disappears when unconfigured
     // teaches the model the capability does not exist, when what is
@@ -298,6 +308,27 @@ async fn run(args: Args) -> Result<()> {
         skill_registry.register(Arc::new(agents::ScheduleList));
         skill_registry.register(Arc::new(agents::ScheduleDelete));
     }
+    // Scheduled tasks (port plan Wave 5), on the reminders' terms: opt-in on
+    // `skills/scheduled-tasks.md`, and tasks that exist are delivered and
+    // shown in Settings either way.
+    if let Err(e) = agents::tasks::seed_default(&skills_path) {
+        warn!(error = %e, dir = %skills_path.display(), "seed scheduled-tasks.md.off failed");
+    }
+    if skills_path.join(format!("{}.md", agents::tasks::TASKS_DOC_STEM)).exists() {
+        skill_registry.register(Arc::new(agents::tasks::TaskCreate));
+        skill_registry.register(Arc::new(agents::tasks::TaskList));
+        skill_registry.register(Arc::new(agents::tasks::TaskEdit));
+    }
+    // The shared task board (port plan 4.4), opt-in on
+    // `skills/team-tasks.md`. A delegated agent has these too.
+    if let Err(e) = agents::board::seed_default(&skills_path) {
+        warn!(error = %e, dir = %skills_path.display(), "seed team-tasks.md.off failed");
+    }
+    if skills_path.join(format!("{}.md", agents::board::BOARD_DOC_STEM)).exists() {
+        for tool in agents::board::BoardTool::ALL {
+            skill_registry.register(Arc::new(tool));
+        }
+    }
     // Memory (`agents::remember`): harness controls whose bodies run in the
     // hub — `remember … session` writes the session log and `recall` reads
     // every session's. The reverse of the reminders: seeded *on*, because
@@ -335,6 +366,9 @@ async fn run(args: Args) -> Result<()> {
     let ralph = Arc::new(agents::Ralph::new());
     skill_registry.register(subagent.clone());
     skill_registry.register(subagent_fork.clone());
+    let send_message = Arc::new(agents::SendMessage::default());
+    skill_registry.register(send_message.clone());
+    skill_registry.register(Arc::new(agents::ListAgents));
     skill_registry.register(ralph.clone());
     // `workflow` is opt-in on the same terms as `agent-team` below, and for
     // the same reason: one call can spend dozens of full LLM conversations,
@@ -369,7 +403,7 @@ async fn run(args: Args) -> Result<()> {
     // an MCP server is somebody else's process, and the agent has to come
     // up without it.
     let mcp = agents::mcp::load_all(&agents::mcp::config_dir()).await;
-    let mcp_tool_count = mcp.tools.len();
+    let mcp_tool_count: usize = mcp.servers.iter().map(|(_, n)| n).sum();
     for tool in mcp.tools {
         skill_registry.register(tool);
     }
@@ -399,6 +433,7 @@ async fn run(args: Args) -> Result<()> {
     model_eval.attach_registry(&skill_registry);
     subagent.attach_registry(&skill_registry);
     subagent_fork.attach_registry(&skill_registry);
+    send_message.attach_registry(&skill_registry);
     ralph.attach_registry(&skill_registry);
     if let Some(workflow) = &workflow {
         workflow.attach_registry(&skill_registry);
@@ -568,10 +603,23 @@ async fn run(args: Args) -> Result<()> {
         warn!(warning = %w, "memory config");
         let _ = out_tx.send(Frame::event(Event::LogLine { level: "WARN".into(), message: w }));
     }
+    for w in agents::limits::Limits::load_from(&agents::limits::Limits::path()).1 {
+        warn!(warning = %w, "harness limits");
+        let _ = out_tx.send(Frame::event(Event::LogLine { level: "WARN".into(), message: w }));
+    }
+    // `shell.toml` is re-read per command as well.
+    if let (_, Some(w)) = agents::env_guard::ShellConfig::load() {
+        warn!(warning = %w, "shell config");
+        let _ = out_tx.send(Frame::event(Event::LogLine { level: "WARN".into(), message: w }));
+    }
     if args.replay.is_none() {
         memory_keeper::install(chat.clone());
     }
 
+    if let Some(w) = chat.tasks.problem() {
+        warn!(warning = %w, "scheduled tasks");
+        let _ = out_tx.send(Frame::event(Event::LogLine { level: "WARN".into(), message: w }));
+    }
     // The reminder owner (guide §12.8): delivers due reminders to idle
     // sessions as follow-up turns. Restored records that came due while the
     // process was down are simply overdue and go out on the first pass.

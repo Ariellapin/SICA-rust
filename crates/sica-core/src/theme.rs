@@ -364,6 +364,10 @@ pub struct Theme {
     /// Conversation content size, 12..=17 px (default 14). Only the
     /// transcript ladder follows it — chrome type is fixed.
     pub content_px: u8,
+    /// Code blocks, diffs and file reads, 9..=16 px (default 11).
+    pub code_px: u8,
+    /// Command output, 9..=16 px (default 11).
+    pub terminal_px: u8,
 }
 
 impl Theme {
@@ -373,6 +377,8 @@ impl Theme {
             alias: Aliases::light(),
             dark: false,
             content_px: tokens::CONTENT_DEFAULT_PX,
+            code_px: tokens::CODE_DEFAULT_PX,
+            terminal_px: tokens::CODE_DEFAULT_PX,
         }
     }
 
@@ -382,6 +388,8 @@ impl Theme {
             alias: Aliases::dark(),
             dark: true,
             content_px: tokens::CONTENT_DEFAULT_PX,
+            code_px: tokens::CODE_DEFAULT_PX,
+            terminal_px: tokens::CODE_DEFAULT_PX,
         }
     }
 
@@ -450,6 +458,9 @@ pub mod tokens {
     pub const CONTENT_MIN_PX: u8 = 12;
     pub const CONTENT_MAX_PX: u8 = 17;
     pub const CONTENT_DEFAULT_PX: u8 = 14;
+    pub const CODE_MIN_PX: u8 = 9;
+    pub const CODE_MAX_PX: u8 = 16;
+    pub const CODE_DEFAULT_PX: u8 = 11;
 
     // Shell metrics (§2.1).
     pub const SIDEBAR_DEFAULT: f32 = 280.0;

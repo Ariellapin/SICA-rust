@@ -14,13 +14,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::shell::{self, Shell};
 use crate::skill::{Concurrency, Skill, SkillContext, SkillOutcome};
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OUTPUT: usize = 32 * 1024;
 const MAX_FILE: u64 = 1024 * 1024;
 /// `glob` returns at most this many paths (newest first).
 const MAX_GLOB: usize = 100;
@@ -52,7 +49,10 @@ pub const READ_FILE_DESCRIPTION: &str =
     "Read a UTF-8 file: its exact text, whole, with line numbers. \
      Positional args: <path>. Optional named args: start, end (1-based line \
      range), full. A file too long for one call returns a map of it first. \
-     Relative paths resolve against the working directory; up to 1 MiB.";
+     Relative paths resolve against the working directory; up to 1 MiB. \
+     Use this — not shell commands such as Get-Content, type, more, cat, \
+     sed, head or tail — to look at a text file; start and end read a line \
+     range or continue a long one.";
 
 pub const WRITE_FILE_DESCRIPTION: &str =
     "Write UTF-8 content to a file. Positional args: <path> <content>. \
@@ -110,7 +110,9 @@ Behaviour:
 - A failure with a known cause ends with a `--- hint ---` section saying how
   to fix it.
 - Stdout and stderr are each capped to **32 KiB** before being returned.
-- A timeout of **30 seconds** kills the child and reports an error outcome.
+- A command still running after **30 seconds** (or its `timeout_secs`) is not
+  stopped: it carries on as a background job, and the result shows what it
+  printed so far and the job id. Inside a subagent it is stopped instead.
 - The outcome `ok` mirrors the child exit code (0 = ok), reported as the
   `exit=N` marker at the top of the result.
 - Optional named arg `cwd` (JSON-fenced / native calls only): the directory
@@ -177,8 +179,13 @@ Behaviour:
 - A failure with a known cause ends with a `--- hint ---` section saying how
   to fix it.
 - Stdout and stderr are each capped to **32 KiB** before being returned.
-- A timeout of **30 seconds** kills the child and reports an error outcome.
-- The outcome `ok` mirrors the child exit code (0 = ok).
+- A command still running after **30 seconds** (or its `timeout_secs`) is not
+  stopped: it carries on as a background job, and the result shows what it
+  printed so far and the job id. Inside a subagent it is stopped instead.
+- The outcome `ok` mirrors the child exit code (0 = ok). A bare `exit=1` from
+  a command that was interrupted is the interruption, not the command failing.
+- Before deleting or moving anything, check the resolved absolute path. Do not
+  assign to automatic variables such as `$HOME`, `$PWD` or `$Error`.
 - Optional named arg `cwd` (JSON-fenced / native calls only): the directory
   to run in, relative to the working directory unless absolute. Without it
   the command runs in the working directory.
@@ -195,6 +202,10 @@ Read a file from disk. You get the file's **exact text**, never a summary of
 it, line-numbered (`  <n>\t<line>`) so you can quote exact lines to
 `edit-file`. One call returns the whole file whenever it fits — do not read
 a file in pieces to get its real text.
+
+Use `read-file`, not shell commands such as `Get-Content`, `type`, `more`,
+`cat`, `sed`, `head` or `tail`, to look at a text file. `start` and `end`
+read a line range or continue a long file.
 
 Invocation (single line):
 
@@ -275,11 +286,15 @@ Invocation (JSON-fenced form preferred — the arguments contain newlines):
     ```
 
 Behaviour:
-- `old` must match the file **exactly once**, byte for byte (indentation and
-  newlines included). `read-file` first — its line-numbered output tells you
-  the exact text.
+- `old` must match the file **exactly once**, character for character
+  (indentation and spaces included). `read-file` first — its line-numbered
+  output tells you the exact text.
+- Line endings are matched for you: write `\n` between lines whether the
+  file uses LF or CRLF. The file keeps its own line endings.
 - 0 matches or more than 1 match is an error; include more surrounding lines
   in `old` to make it unique.
+- Optional `"replace_all": true` replaces every occurrence of `old` instead
+  (renaming a variable through a file).
 - The result shows the changed region with line numbers so you can verify it.
 "#;
 
@@ -337,7 +352,10 @@ pub struct RunCli(pub Option<Arc<crate::jobs::JobRegistry>>);
 #[async_trait]
 impl Skill for RunCli {
     fn name(&self) -> &str { RUN_CLI_NAME }
-    fn description(&self) -> &str { RUN_CLI_DESCRIPTION }
+    fn description(&self) -> &str {
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| crate::limits::quoted(RUN_CLI_DESCRIPTION))
+    }
     fn positional_args(&self) -> Vec<String> { vec!["command".into()] }
     fn optional_args(&self) -> Vec<String> {
         vec!["cwd".into(), "background".into(), "timeout_secs".into()]
@@ -375,7 +393,8 @@ impl Skill for RunCli {
             format!("ran in PowerShell — {why}, which cmd.exe does not have; call run-pwsh for PowerShell")
         });
         let run = ShellRun { exe, shell: kind, command: &command, note };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
+        let promote = promotion(&self.0, "cli", &ctx);
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout(), promote).await
     }
 }
 
@@ -462,8 +481,30 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
     };
     match asked {
         Some(secs) if secs > 0 => Duration::from_secs(secs).min(skill_timeout),
-        _ => CLI_TIMEOUT,
+        _ => crate::limits::get().command_wait().min(skill_timeout),
     }
+}
+
+//// Where a foreground command that outlives its wait goes instead of being
+/// killed: the session's job registry (dsh's `promoteOnTimeout`).
+struct Promote<'a> {
+    jobs:       &'a Arc<crate::jobs::JobRegistry>,
+    session_id: u64,
+    kind:       &'static str,
+}
+
+/// A call may hand its command over only from the session's own turn. A
+/// skill body runs one level below the call that started it, so that turn's
+/// calls see depth 1; a child run's calls (subagent, ralph, a PTC program)
+/// see 2 or more, and a child has no later turn to read the job in.
+fn promotion<'a>(
+    jobs: &'a Option<Arc<crate::jobs::JobRegistry>>,
+    kind: &'static str,
+    ctx: &SkillContext,
+) -> Option<Promote<'a>> {
+    let jobs = jobs.as_ref()?;
+    let session_id = ctx.sub.session_id?;
+    (ctx.sub.depth <= 1).then_some(Promote { jobs, session_id, kind })
 }
 
 /// Spawn a prepared shell command, cap its streams, and report
@@ -474,12 +515,18 @@ fn shell_timeout(args: &Value, skill_timeout: Duration) -> Duration {
 /// kill-on-close Job Object so the processes *it* started die with it —
 /// without that a timed-out `cmd /C npm install` leaves `node` running.
 /// `SICA_SESSION_ID` is set for scripts that want to know their caller.
+///
+/// A command still running at `limit` becomes a background job when
+/// `promote` allows it: the call returns what it printed so far and the job
+/// id, and the command carries on. Otherwise it is killed, and the call
+/// still returns what it printed before that.
 async fn run_shell(
     mut cmd: Command,
     run: ShellRun<'_>,
     ctx: &SkillContext,
     limit: Duration,
     max: Duration,
+    promote: Option<Promote<'_>>,
 ) -> SkillOutcome {
     let exe = run.exe;
     if let Some(session) = &ctx.sub.spill_label {
@@ -490,29 +537,88 @@ async fn run_shell(
     cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return err(&format!("spawn {exe}: {e}")),
     };
+    let started_at = chrono::Utc::now().timestamp_millis();
     // Held until the child has finished: dropping it closes the job.
-    let _job = crate::proc::JobGuard::attach(&child);
-
-    let output = match timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(o))  => o,
-        Ok(Err(e)) => return err(&format!("wait {exe}: {e}")),
-        Err(_)     => return err(&shell::timeout_message(limit, max)),
+    let guard = crate::proc::JobGuard::attach(&child);
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let (mut out, mut errb) = (Vec::new(), Vec::new());
+    let (mut ob, mut eb) = ([0u8; 8192], [0u8; 8192]);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    use crate::jobs::read_some;
+    // `None`: the wait ran out with the command still running.
+    let status = loop {
+        tokio::select! {
+            n = read_some(&mut out_pipe, &mut ob) => match n {
+                Some(0) | None => out_pipe = None,
+                Some(n) => out.extend_from_slice(&ob[..n]),
+            },
+            n = read_some(&mut err_pipe, &mut eb) => match n {
+                Some(0) | None => err_pipe = None,
+                Some(n) => errb.extend_from_slice(&eb[..n]),
+            },
+            res = child.wait(), if out_pipe.is_none() && err_pipe.is_none() => match res {
+                Ok(st) => break Some(st),
+                Err(e) => return err(&format!("wait {exe}: {e}")),
+            },
+            _ = &mut deadline => break None,
+        }
     };
 
-    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let ok = output.status.success();
+    let mut stdout = String::from_utf8_lossy(&out).to_string();
+    let mut stderr = String::from_utf8_lossy(&errb).to_string();
+    let Some(status) = status else {
+        cap_stream(&mut stdout, "stdout", exe, ctx);
+        cap_stream(&mut stderr, "stderr", exe, ctx);
+        let printed = format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        let mut refused = None;
+        if let Some(p) = promote {
+            let handover = crate::jobs::Handover {
+                child,
+                guard,
+                stdout: out_pipe,
+                stderr: err_pipe,
+                shown: (out.len() + errb.len()) as u64,
+                started_at,
+            };
+            match p.jobs.adopt(p.session_id, p.kind, run.command, handover) {
+                Ok(id) => {
+                    return SkillOutcome {
+                        ok:      true,
+                        summary: format!(
+                            "exit=running\n{printed}\n[still running after {}s; moved to \
+                             background job `{id}`]\n--- hint ---\n{}",
+                            limit.as_secs(),
+                            shell::promoted_message(&id),
+                        ),
+                    };
+                }
+                // Dropping the handover kills the command, as below.
+                Err((why, _handover)) => refused = Some(why),
+            }
+        }
+        let mut summary = format!("{}\n{printed}", shell::timeout_message(limit, max));
+        if let Some(why) = refused {
+            summary.push_str(&format!("\n--- note ---\nit could not become a background job: {why}"));
+        }
+        return err(&summary);
+    };
+
+    let ok = status.success();
     // Matched against the whole stream, before the cap can cut it.
-    let code = output.status.code().unwrap_or(-1);
+    let code = status.code();
     let hint = (!ok)
         .then(|| {
             shell::failure_hint(run.shell, run.command, &stderr).or_else(|| {
-                shell::silent_exit_hint(run.shell, run.command, code, &stderr).map(str::to_string)
+                shell::silent_exit_hint(run.shell, run.command, code.unwrap_or(-1), &stderr)
+                    .map(str::to_string)
             })
+            .or_else(|| crate::env_guard::hint(&format!("{}\n{stdout}\n{stderr}", run.command)))
         })
         .flatten();
     // Over the cap the stream is kept whole on disk (guide §6.9) and the
@@ -520,7 +626,9 @@ async fn run_shell(
     // oversized output goes through, instead of the tail being discarded.
     cap_stream(&mut stdout, "stdout", exe, ctx);
     cap_stream(&mut stderr, "stderr", exe, ctx);
-    let mut summary = format!("exit={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    // A process ended by a signal has no exit code; `-1` would read as one.
+    let exit = code.map_or_else(|| "none (ended by a signal)".to_string(), |c| c.to_string());
+    let mut summary = format!("exit={exit}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
     if let Some(note) = run.note {
         summary.push_str(&format!("\n--- note ---\n{note}"));
     }
@@ -536,7 +644,10 @@ pub struct RunPwsh(pub Option<Arc<crate::jobs::JobRegistry>>);
 #[async_trait]
 impl Skill for RunPwsh {
     fn name(&self) -> &str { RUN_PWSH_NAME }
-    fn description(&self) -> &str { RUN_PWSH_DESCRIPTION }
+    fn description(&self) -> &str {
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| crate::limits::quoted(RUN_PWSH_DESCRIPTION))
+    }
     fn positional_args(&self) -> Vec<String> { vec!["command".into()] }
     fn optional_args(&self) -> Vec<String> {
         vec!["cwd".into(), "background".into(), "timeout_secs".into()]
@@ -563,7 +674,8 @@ impl Skill for RunPwsh {
             return start_background(&self.0, "pwsh", &command, cmd, &ctx);
         }
         let run = ShellRun { exe, shell: Shell::PowerShell, command: &command, note: None };
-        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout()).await
+        let promote = promotion(&self.0, "pwsh", &ctx);
+        run_shell(cmd, run, &ctx, shell_timeout(&args, self.timeout()), self.timeout(), promote).await
     }
 }
 
@@ -587,6 +699,7 @@ impl ReadFile {
 #[async_trait]
 impl Skill for ReadFile {
     fn name(&self) -> &str { READ_FILE_NAME }
+    fn verbatim(&self) -> bool { true }
     fn description(&self) -> &str { READ_FILE_DESCRIPTION }
     fn positional_args(&self) -> Vec<String> { vec!["path".into()] }
     fn optional_args(&self) -> Vec<String> { vec!["start".into(), "end".into(), "full".into()] }
@@ -1008,7 +1121,7 @@ fn is_powershell_file(path: &Path) -> bool {
 /// to "the string is missing the terminator" on a line that had one. A
 /// PowerShell file with any non-ASCII text gets the mark; an ASCII one, and
 /// every other file, is written as given.
-fn with_script_bom<'a>(path: &Path, text: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
+pub(crate) fn with_script_bom<'a>(path: &Path, text: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
     if is_powershell_file(path) && !text.is_ascii() && !text.starts_with(UTF8_BOM) {
         (std::borrow::Cow::Owned(format!("{UTF8_BOM}{text}")), true)
     } else {
@@ -1057,6 +1170,7 @@ impl Skill for EditFile {
     fn positional_args(&self) -> Vec<String> {
         vec!["path".into(), "old".into(), "new".into()]
     }
+    fn optional_args(&self) -> Vec<String> { vec!["replace_all".into()] }
 
     async fn run(&self, args: Value, ctx: SkillContext) -> SkillOutcome {
         let root = call_root(Some(&self.root), &ctx);
@@ -1092,27 +1206,54 @@ impl Skill for EditFile {
             }
         };
 
-        // Literal, non-overlapping match count. Exactly one, or the model
-        // gets a specific reason: 0 means the file moved under it, >1 means
-        // the anchor is ambiguous.
-        let count = text.match_indices(&old).count();
-        match count {
+        // Literal, non-overlapping matches, with every line break read as
+        // LF on both sides: a model writes `\n` whatever the file uses, and
+        // against a CRLF file that never matched — it was then told the
+        // file "may have changed", which sent it to read the file again.
+        // Exactly one match, or the model gets a specific reason: 0 means
+        // the text is not there, >1 means the anchor is ambiguous.
+        let replace_all = crate::control::flag_arg(args.get("replace_all"));
+        let (plain, dropped) = lf_normalised(&text);
+        let old_lf = old.replace("\r\n", "\n");
+        let new_lf = new.replace("\r\n", "\n");
+        let hits: Vec<usize> = plain.match_indices(&old_lf).map(|(i, _)| i).collect();
+        match hits.len() {
             0 => {
                 return err(
                     "old text not found — the file may have changed since you read it; \
                      read it again and copy the exact text (whitespace included)",
                 )
             }
-            n if n > 1 => {
+            n if n > 1 && !replace_all => {
                 return err(&format!(
-                    "old text matches {n} times — include more surrounding lines to make it unique"
+                    "old text matches {n} times — include more surrounding lines to make it \
+                     unique, or pass 'replace_all=true' to replace every one"
                 ))
             }
             _ => {}
         }
 
-        let at = text.find(&old).expect("counted one match");
-        let updated = format!("{}{}{}", &text[..at], new, &text[at + old.len()..]);
+        // Rebuild from the file's own bytes, so nothing outside the matches
+        // changes — its line endings included. What goes in takes the line
+        // endings of what it replaces.
+        let mut updated = String::with_capacity(text.len() + new_lf.len());
+        let (mut cursor, mut removed, mut added, mut first) = (0, 0, 0, 0);
+        for (n, &hit) in hits.iter().enumerate() {
+            let start = raw_offset(hit, &dropped);
+            let end = raw_offset(hit + old_lf.len(), &dropped);
+            let insert = if wants_crlf(&text[start..end], &text) {
+                std::borrow::Cow::Owned(new_lf.replace('\n', "\r\n"))
+            } else {
+                std::borrow::Cow::Borrowed(new_lf.as_str())
+            };
+            updated.push_str(&text[cursor..start]);
+            updated.push_str(&insert);
+            cursor = end;
+            if n == 0 {
+                (removed, added, first) = (end - start, insert.len(), start);
+            }
+        }
+        updated.push_str(&text[cursor..]);
         let (stored, bom) = with_script_bom(&resolved, &updated);
         if let Err(e) = fs::write(&resolved, stored.as_bytes()) {
             return err(&format!("write {}: {e}", resolved.display()));
@@ -1121,24 +1262,65 @@ impl Skill for EditFile {
         // Show the changed region with line numbers (three lines of context
         // either side) so the model can verify without another read. The
         // replacement starts on the same line number in the updated file.
-        let before_lines = text[..at].matches('\n').count() + 1;
-        let old_lines = old.matches('\n').count() + 1;
-        let new_lines = new.matches('\n').count() + 1;
+        let before_lines = text[..first].matches('\n').count() + 1;
+        let old_lines = old_lf.matches('\n').count() + 1;
+        let new_lines = new_lf.matches('\n').count() + 1;
         let end_line = before_lines + old_lines.max(new_lines) - 1;
         let from = before_lines.saturating_sub(3).max(1);
         let to = end_line + 3;
+        let what = match hits.len() {
+            1 => format!("replaced {removed} bytes with {added} bytes"),
+            n => format!("replaced all {n} occurrences ({removed} bytes with {added} bytes each)"),
+        };
         SkillOutcome {
             ok: true,
             summary: format!(
-                "replaced {} bytes with {} bytes in {}{}\n{}",
-                old.len(),
-                new.len(),
+                "{what} in {}{}\n{}{}",
                 resolved.display(),
                 if bom { BOM_NOTE } else { "" },
+                if hits.len() > 1 { "the first one:\n" } else { "" },
                 numbered_range(&updated, Some(from), Some(to)),
             ),
         }
     }
+}
+
+/// `text` with every CRLF written as LF, and where the `\r`s were: the
+/// offsets, in the result, of each `\n` that had one in front of it.
+fn lf_normalised(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("\r\n") {
+        out.push_str(&rest[..i]);
+        dropped.push(out.len());
+        rest = &rest[i + 1..];
+    }
+    out.push_str(rest);
+    (out, dropped)
+}
+
+/// The offset in the original text of offset `at` in its [`lf_normalised`]
+/// form. An offset just before a line break maps to just before its `\r`,
+/// so a match that stops at the end of a line leaves the whole CRLF behind.
+fn raw_offset(at: usize, dropped: &[usize]) -> usize {
+    at + dropped.partition_point(|&p| p < at)
+}
+
+/// Whether text replacing `replaced` should be written with CRLF: as most
+/// of `replaced`'s own line breaks are, or, when it has none (or as many of
+/// each), as most of the file's are.
+fn wants_crlf(replaced: &str, file: &str) -> bool {
+    let breaks = |s: &str| {
+        let crlf = s.matches("\r\n").count();
+        (crlf, s.matches('\n').count() - crlf)
+    };
+    let (crlf, lf) = breaks(replaced);
+    if crlf != lf {
+        return crlf > lf;
+    }
+    let (crlf, lf) = breaks(file);
+    crlf > lf
 }
 
 pub struct Glob {
@@ -1673,18 +1855,19 @@ fn names_skill_docs(pattern: &str) -> bool {
 /// Cap one output stream at `limit` bytes, keeping the head. The omission
 /// notice uses the shared `retain` wording so the model reads the same
 /// sentence here as on a spill digest or a pruned result.
-/// Cap one shell stream at [`MAX_OUTPUT`]. In a session the full stream is
+/// Cap one shell stream at `limits::command_output`. In a session the full stream is
 /// spilled first, so the marker names a file to `read-file`; outside one
 /// (tests, the catalogue probe) it is plain truncation.
 fn cap_stream(s: &mut String, stream: &str, exe: &str, ctx: &SkillContext) {
-    if s.len() <= MAX_OUTPUT {
+    let cap = crate::limits::get().command_output();
+    if s.len() <= cap {
         return;
     }
     if let Some(label) = ctx.sub.spill_label.as_deref() {
         let skill = format!("{exe}-{stream}");
         let id = ctx.sub.parent_id.unwrap_or(0);
         if let Ok(path) = crate::spill::write(&sica_core::paths::spill_dir(), label, &skill, id, s) {
-            let window = sica_core::retain::head_only(s, MAX_OUTPUT);
+            let window = sica_core::retain::head_only(s, cap);
             let marker = sica_core::retain::notice(
                 window.omitted,
                 &format!(
@@ -1698,7 +1881,7 @@ fn cap_stream(s: &mut String, stream: &str, exe: &str, ctx: &SkillContext) {
             return;
         }
     }
-    truncate(s, MAX_OUTPUT);
+    truncate(s, cap);
 }
 
 fn truncate(s: &mut String, limit: usize) {
@@ -1743,6 +1926,20 @@ mod tests {
     struct NullSink;
     impl crate::agent::EventSink for NullSink {
         fn emit(&self, _ev: protocol::Event) {}
+    }
+
+    /// Plan 1.7, pinned because dsh lost the same sentence once to an
+    /// unrelated prompt change: the read tool names the shell commands it
+    /// replaces, in its catalogue line and in both copies of its doc.
+    #[test]
+    fn read_file_says_to_use_it_instead_of_the_shell() {
+        for text in [READ_FILE_DESCRIPTION, READ_FILE_SEED_MD] {
+            for name in ["Get-Content", "type", "cat", "sed", "head", "tail"] {
+                assert!(text.contains(name), "{name} missing from: {text}");
+            }
+        }
+        let doc = include_str!("../../../skills/read-file.md");
+        assert!(doc.contains("not shell commands such as `Get-Content`"), "{doc}");
     }
 
     #[test]
@@ -2076,6 +2273,98 @@ mod tests {
         let absent = e.run(json!({ "path": "ghost.txt", "old": "a", "new": "b" }), ctx()).await;
         assert!(!absent.ok);
         assert!(absent.summary.contains("write-file"), "{}", absent.summary);
+        // The ambiguous anchor names the other way out, and nothing was written.
+        assert!(dup.summary.contains("'replace_all=true'"), "{}", dup.summary);
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\ny\nx\n");
+    }
+
+    /// The sources here are CRLF and a model writes `\n`: a multi-line
+    /// `old` never matched, and the reply blamed a stale read.
+    #[tokio::test]
+    async fn edit_matches_across_line_endings_and_keeps_the_files_own() {
+        let dir = tempdir();
+        let e = EditFile::new(dir.clone());
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+
+        // LF `old` and `new` against a CRLF file: it matches, and what goes
+        // in is CRLF like the rest.
+        std::fs::write(dir.join("crlf.rs"), "fn a() {\r\n    one();\r\n}\r\nfn b() {}\r\n").unwrap();
+        let out = e
+            .run(
+                json!({ "path": "crlf.rs", "old": "fn a() {\n    one();\n}", "new": "fn a() {\n    one();\n    two();\n}" }),
+                ctx(),
+            )
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("crlf.rs"), "fn a() {\r\n    one();\r\n    two();\r\n}\r\nfn b() {}\r\n");
+        assert!(out.summary.contains("    3\t    two();"), "{}", out.summary);
+
+        // A one-line `old` has no line break of its own to copy, so a
+        // multi-line `new` takes the file's.
+        let out = e.run(json!({ "path": "crlf.rs", "old": "fn b() {}", "new": "fn b() {\n}" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(read("crlf.rs").ends_with("}\r\nfn b() {\r\n}\r\n"), "{:?}", read("crlf.rs"));
+
+        // CRLF `old` (copied from somewhere else) against an LF file.
+        std::fs::write(dir.join("lf.rs"), "a\nb\nc\n").unwrap();
+        let out = e.run(json!({ "path": "lf.rs", "old": "a\r\nb", "new": "A\r\nB" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("lf.rs"), "A\nB\nc\n");
+
+        // A file with both: only the matched lines change, and each
+        // replacement follows the lines it replaces.
+        std::fs::write(dir.join("mixed.txt"), "one\r\ntwo\r\nthree\nfour\nfive\r\n").unwrap();
+        let out = e.run(json!({ "path": "mixed.txt", "old": "three\nfour\n", "new": "3\n4\n" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("mixed.txt"), "one\r\ntwo\r\n3\n4\nfive\r\n");
+        let out = e.run(json!({ "path": "mixed.txt", "old": "one\ntwo\n", "new": "1\n2\n" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("mixed.txt"), "1\r\n2\r\n3\n4\nfive\r\n");
+
+        // A match that stops at the end of a line leaves its CRLF whole,
+        // and one that starts with the line break takes the `\r` with it.
+        std::fs::write(dir.join("ends.txt"), "héllo\r\nwörld\r\n").unwrap();
+        let out = e.run(json!({ "path": "ends.txt", "old": "héllo", "new": "hi" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("ends.txt"), "hi\r\nwörld\r\n");
+        let out = e.run(json!({ "path": "ends.txt", "old": "\nwörld", "new": "" }), ctx()).await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(read("ends.txt"), "hi\r\n");
+    }
+
+    #[tokio::test]
+    async fn edit_replace_all_replaces_every_occurrence() {
+        let dir = tempdir();
+        let e = EditFile::new(dir.clone());
+        std::fs::write(dir.join("f.rs"), "let old_name = 1;\r\nuse(old_name);\r\nold_name\r\n").unwrap();
+        let out = e
+            .run(json!({ "path": "f.rs", "old": "old_name", "new": "new_name", "replace_all": "true" }), ctx())
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.rs")).unwrap(),
+            "let new_name = 1;\r\nuse(new_name);\r\nnew_name\r\n"
+        );
+        assert!(out.summary.starts_with("replaced all 3 occurrences (8 bytes with 8 bytes each)"), "{}", out.summary);
+        // One occurrence reads as an ordinary edit.
+        let out = e.run(json!({ "path": "f.rs", "old": "use(", "new": "call(", "replace_all": true }), ctx()).await;
+        assert!(out.summary.starts_with("replaced 4 bytes with 5 bytes"), "{}", out.summary);
+        // Still an error when the text is not there.
+        let out = e.run(json!({ "path": "f.rs", "old": "absent", "new": "x", "replace_all": true }), ctx()).await;
+        assert!(!out.ok && out.summary.contains("not found"), "{}", out.summary);
+    }
+
+    #[test]
+    fn lf_offsets_map_back_to_the_original() {
+        let (plain, dropped) = lf_normalised("a\r\nbc\nd\r\n\r\ne");
+        assert_eq!(plain, "a\nbc\nd\n\ne");
+        assert_eq!(dropped, vec![1, 6, 7]);
+        // Before a break that had a `\r`: before the `\r`. After it: after the `\n`.
+        assert_eq!(raw_offset(1, &dropped), 1);
+        assert_eq!(raw_offset(2, &dropped), 3);
+        assert_eq!(raw_offset(5, &dropped), 6);
+        assert_eq!(raw_offset(plain.len(), &dropped), "a\r\nbc\nd\r\n\r\ne".len());
+        assert_eq!(lf_normalised("no breaks"), ("no breaks".to_string(), vec![]));
     }
 
     #[tokio::test]
@@ -2435,5 +2724,48 @@ mod tests {
             "{}",
             out.summary
         );
+    }
+
+    /// Plan 1.3: a command that outlives its wait carries on as a job, and
+    /// the job's first read starts after what the call returned. A child
+    /// run's call is still stopped, and says what it printed first.
+    #[tokio::test]
+    async fn a_command_past_its_wait_becomes_a_background_job() {
+        let jobs = std::sync::Arc::new(crate::jobs::JobRegistry::new());
+        let command = if cfg!(windows) {
+            "echo first& ping -n 4 127.0.0.1 > NUL & echo second"
+        } else {
+            "echo first; sleep 3; echo second"
+        };
+        let mut c = ctx();
+        c.sub.session_id = Some(9);
+        c.sub.depth = 1;
+        let out = RunCli(Some(jobs.clone()))
+            .run(json!({ "command": command, "timeout_secs": 1 }), c)
+            .await;
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.starts_with("exit=running\n--- stdout ---\nfirst"), "{}", out.summary);
+        assert!(out.summary.contains("[still running after 1s; moved to background job `cli-1`]"), "{}", out.summary);
+        assert!(out.summary.contains("job-output 'cli-1' 'wait=true'"), "{}", out.summary);
+        assert_eq!(
+            jobs.wait(9, "cli-1", Duration::from_secs(20)).await,
+            crate::jobs::WaitEnd::Settled
+        );
+        let (rest, lost, status, _) = jobs.read(9, "cli-1").unwrap();
+        assert_eq!((lost, status), (0, crate::jobs::JobStatus::Exited { code: 0 }));
+        assert!(rest.contains("second") && !rest.contains("first"), "{rest:?}");
+
+        // From inside a child run: stopped, with what it printed so far.
+        let mut c = ctx();
+        c.sub.session_id = Some(9);
+        c.sub.depth = 2;
+        let out = RunCli(Some(jobs.clone()))
+            .run(json!({ "command": command, "timeout_secs": 1 }), c)
+            .await;
+        assert!(!out.ok);
+        assert!(out.summary.starts_with("timeout after 1s\n--- hint ---\n"), "{}", out.summary);
+        assert!(out.summary.contains("--- stdout ---\nfirst"), "{}", out.summary);
+        assert_eq!(jobs.list(9).len(), 1, "no second job");
+        jobs.clear(9);
     }
 }

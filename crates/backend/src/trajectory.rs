@@ -232,6 +232,7 @@ fn describe(kind: &EventKind) -> Described {
             row(EventTag::System, format!("retitled · {title}")).payload(title.clone())
         }
         EventKind::SessionArchived => row(EventTag::System, "archived".into()),
+        EventKind::SessionUnarchived => row(EventTag::System, "unarchived".into()),
         // One edge of an orchestrated run (§6.11). The ledger shows the
         // edges; the transcript shows the tree they fold into.
         EventKind::WorkflowRun { run_id, phase, member, state, .. } => {
@@ -337,7 +338,7 @@ fn describe(kind: &EventKind) -> Described {
         )
         .payload(reason.clone())
         .ok(false),
-        EventKind::TokenUsage { used, limit, budget, prompt_tokens, completion_tokens } => row(
+        EventKind::TokenUsage { used, limit, budget, prompt_tokens, completion_tokens, .. } => row(
             EventTag::Usage,
             format!(
                 "{used} / {budget} tok (window {limit}){}",
@@ -410,6 +411,27 @@ fn describe(kind: &EventKind) -> Described {
                 .payload(system.clone())
                 .result(if tools.is_empty() { options.clone() } else { tools.clone() })
         }
+        EventKind::WorkingDirChanged { cwd, previous } => row(
+            EventTag::System,
+            match previous {
+                Some(p) => format!("working directory {} → {}", p.display(), cwd.display()),
+                None => format!("working directory → {}", cwd.display()),
+            },
+        ),
+        EventKind::DelegatedFrom { parent, name, .. } => {
+            row(EventTag::System, format!("agent `{name}`, started by session {parent}"))
+        }
+        EventKind::TeamTask { task, by } => row(
+            EventTag::System,
+            format!("task {} {} · {} · by {by}", task.id, task.status.label(), task.subject),
+        )
+        .payload(task.description.clone()),
+        EventKind::Forked { from, through_seq } => {
+            row(EventTag::System, format!("forked from session {from} · inherited through seq {through_seq}"))
+        }
+        EventKind::JobStarted { id, kind, command } => {
+            row(EventTag::Job, format!("job {id} started · {kind} · {command}")).payload(command.clone())
+        }
         EventKind::JobFinished { id, status, exit_code } => {
             let text = match exit_code {
                 Some(c) => format!("job {id} · {status} · exit {c}"),
@@ -436,13 +458,14 @@ fn describe(kind: &EventKind) -> Described {
             };
             row(EventTag::Command, text).payload(prompt.clone().unwrap_or_default())
         }
-        EventKind::MessageFeedback { seq_ref, rating, note } => {
+        EventKind::MessageFeedback { seq_ref, rating, category, note } => {
             let word = match rating {
                 1 => "thumbs up",
                 -1 => "thumbs down",
                 _ => "rating cleared",
             };
-            row(EventTag::Other, format!("message {seq_ref} · {word}"))
+            let about = category.as_ref().map(|c| format!(" · {c}")).unwrap_or_default();
+            row(EventTag::Other, format!("message {seq_ref} · {word}{about}"))
                 .payload(note.clone().unwrap_or_default())
         }
         EventKind::TicketOpened { ticket_id, origin, module, .. } => {
@@ -629,6 +652,9 @@ mod tests {
             budget: 3600,
             prompt_tokens: Some(1000),
             completion_tokens: Some(200),
+            cached_tokens: None,
+            ttft_ms: None,
+            model_ms: None,
         }]);
         let (rows, _, _, _) = page(&log, 2, 0);
         assert_eq!(rows[0].tag, EventTag::Usage);
@@ -644,6 +670,9 @@ mod tests {
             budget: 3600,
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
+            ttft_ms: None,
+            model_ms: None,
         }]);
         let (rows, _, _, _) = page(&log, 2, 0);
         assert!(rows[0].text.contains("estimated"));

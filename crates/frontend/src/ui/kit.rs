@@ -180,7 +180,7 @@ impl Level {
     pub fn color(self, t: &Theme) -> Color32 {
         cola(t.alias.border[self as usize])
     }
-    fn stroke(self, t: &Theme) -> Stroke {
+    pub fn stroke(self, t: &Theme) -> Stroke {
         Stroke::new(HAIRLINE, self.color(t))
     }
 }
@@ -431,7 +431,7 @@ pub fn pill(ui: &mut Ui, text: &str, active: bool) -> Response {
     let font = font(12.0, Weight::Regular);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE));
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 24.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(
@@ -572,7 +572,8 @@ pub struct RowOutput {
 /// `[16px leading] 6 [title 13] 8 [2×2 dot] 8 [summary, ellipsized] [suffix]`,
 /// h = `ROW_H + δ`. The leading box crossfades to a chevron on hover, which
 /// is how dsh tells you a row opens without spending a column on a caret.
-/// `running` paints the 2.6 s sweep glare over the row.
+/// `running` paints the 2.6 s sweep glare over the row. A suffix in the
+/// error colour is a verdict ("exit 1") and sits in a capsule.
 pub fn disclosure_row(
     ui: &mut Ui,
     leading: Leading,
@@ -635,6 +636,14 @@ pub fn disclosure_row(
     if let Some((text, color)) = suffix {
         let f = mono_font(11.0);
         let g = painter.layout_no_wrap(text.to_owned(), f, color);
+        if color == col(a.error) {
+            right -= 6.0;
+            let pill = Rect::from_center_size(
+                Pos2::new(right - g.size().x / 2.0, rect.center().y),
+                g.size() + Vec2::new(12.0, 4.0),
+            );
+            painter.rect_filled(pill, Rounding::same(RADIUS_PILL), cola(a.hover_danger));
+        }
         painter.galley(
             Pos2::new(right - g.size().x, rect.center().y - g.size().y / 2.0),
             g.clone(),
@@ -1207,7 +1216,7 @@ pub fn code_block(ui: &mut Ui, lang: &str, text: &str) {
                 .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(mono(text, 11.0, col(a.label[0])))
+                        egui::Label::new(mono(text, t.code_px as f32, col(a.label[0])))
                             .wrap(),
                     );
                 });
@@ -1257,7 +1266,7 @@ fn io_section(ui: &mut Ui, gutter: &str, text: &str, color: Color32, t: &Theme, 
             .max_height(150.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.add(egui::Label::new(mono(text, 11.0, color)).wrap());
+                ui.add(egui::Label::new(mono(text, t.code_px as f32, color)).wrap());
             });
     });
 }
@@ -1271,6 +1280,41 @@ pub fn footnote(ui: &mut Ui, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A pill is a button: every caller toggles on `.clicked()`. Allocated
+    /// with a hover-only sense it never saw one (egui only reports clicks
+    /// to widgets that sense them), so every pill toggle was dead.
+    #[test]
+    fn a_pill_takes_a_click() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let (_app, _rx) = crate::app::App::for_test(&ctx);
+        let at = egui::pos2(14.0, 12.0);
+        let mut clicked = false;
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (n, events) in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)]]
+            .into_iter()
+            .enumerate()
+        {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(n as f64 * 0.1),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(c, |ui| {
+                    clicked |= pill(ui, "Statistics", false).clicked();
+                });
+            });
+        }
+        assert!(clicked);
+    }
+
     use super::*;
 
     #[test]

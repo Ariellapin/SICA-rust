@@ -27,6 +27,8 @@ pub enum UiCommand {
     RebuildAndRestart { release: bool },
     SendRequest(Request),
     SetAutoWatch(bool),
+    /// Start an MCP server, list its tools and stop it (Settings' "Test").
+    ProbeMcp { name: String, config: agents::mcp::ServerConfig },
     Quit,
 }
 
@@ -43,6 +45,8 @@ pub enum UiEvent {
     BuildStarted,
     BuildLine(String),
     BuildFinished { ok: bool, duration_ms: u128 },
+    /// The tools of a tested MCP server, or why it has none to show.
+    McpProbed { name: String, result: Result<Vec<String>, String> },
     IpcConnected,
     IpcDisconnected { error: Option<String> },
     IpcFrame(Frame),
@@ -123,11 +127,16 @@ pub enum UiEvent {
         call_seq: u64,
     },
     ToolCallFinished { id: u64, ok: bool, summary: String, output: String, duration_ms: u64 },
+    /// Every scheduled task (port plan Wave 5).
+    ScheduledTasks { tasks: Vec<protocol::ScheduledTask> },
+    /// `Response::JobTail` — what a watched job last printed.
+    JobTail { session_id: u64, id: String, status: String, running: bool, text: String },
 
     // Session list (forwarded from typed Responses).
     SessionList { sessions: Vec<SessionMeta> },
     /// Content-search hits for the sidebar's search field.
     SessionSearch { hits: Vec<protocol::SessionHit> },
+    ArchivedSessions { sessions: Vec<SessionMeta> },
     /// Folded session projections (§3.3) — the header's stats line and
     /// the sidebar's turn outline.
     SessionStats {
@@ -158,6 +167,7 @@ pub enum UiEvent {
         rows:      Vec<protocol::WorkspaceDump>,
         ungrouped: Vec<u64>,
     },
+    ChildSessionChanged { session_id: u64, running: bool, ok: bool },
     SessionLoaded { session: SessionDump },
     SessionTitleChanged { session_id: u64, title: String },
     /// Outcome text of a harness `RunCommand` (`/compact` …).
@@ -344,6 +354,13 @@ async fn run(mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>, bridge: Arc<UiBridg
                         auto_watch = on;
                         bridge.send(UiEvent::Log(format!("auto-watch = {on}")));
                     }
+                    UiCommand::ProbeMcp { name, config } => {
+                        let bridge = bridge.clone();
+                        tokio::spawn(async move {
+                            let result = agents::mcp::probe(&name, &config).await;
+                            bridge.send(UiEvent::McpProbed { name, result });
+                        });
+                    }
                     UiCommand::Quit => {
                         if let Some(r) = running.take() {
                             stop_be(r, &bridge).await;
@@ -414,6 +431,10 @@ pub fn forward_event(bridge: &Arc<UiBridge>, ev: Event) {
         Event::WorkspacesChanged { rows, ungrouped } => {
             UiEvent::WorkspacesChanged { rows, ungrouped }
         }
+        Event::ChildSessionChanged { session_id, running, ok, .. } => {
+            UiEvent::ChildSessionChanged { session_id, running, ok }
+        }
+        Event::ScheduledTasksChanged { tasks } => UiEvent::ScheduledTasks { tasks },
         Event::WorkflowRunChanged { session_id, run } => {
             UiEvent::WorkflowRunChanged { session_id, run }
         }

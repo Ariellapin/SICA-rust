@@ -13,6 +13,7 @@ mod composer;
 mod control;
 pub mod details;
 mod dock;
+mod file_menu;
 pub(crate) mod md_blocks;
 mod memory;
 mod messages;
@@ -21,9 +22,12 @@ mod slash_menu;
 mod tool_row;
 pub mod trajectory;
 mod user_text;
+mod work_details;
 
+pub use file_menu::{draw as file_menu, pointer_anchor, FileMenu};
 pub use memory::panel as memory_panel;
 pub use messages::lightbox;
+pub use work_details::WorkDetails;
 
 use egui::{Align, Align2, Layout, Rect, Sense, Vec2};
 
@@ -162,6 +166,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                     // and go (jobs, reminders) never shift it.
                     memory::action(app, ui);
                     jobs_action(app, ui);
+                    agents_action(app, ui);
                     schedule_action(app, ui);
                 });
             });
@@ -450,6 +455,86 @@ fn relative_target(fire_at: i64, now: i64) -> String {
     } else {
         format!("{text} ago")
     }
+}
+
+/// `● 2 agents running` (port plan 6.10): the agents of this session that
+/// work right now, each a click away. Finished ones are not counted — their
+/// reports are in the transcript and their rows in the sidebar.
+fn agents_action(app: &mut App, ui: &mut egui::Ui) {
+    let running: Vec<(u64, String, String)> = app
+        .chat
+        .sessions
+        .iter()
+        .filter(|s| app.chat.running_sessions.contains(&s.id))
+        .filter_map(|s| {
+            let c = s.child_of.as_ref()?;
+            (c.session_id == app.chat.session_id)
+                .then(|| (s.id, c.name.clone(), s.title.clone()))
+        })
+        .collect();
+    if running.is_empty() {
+        app.menu_open.agents = false;
+        return;
+    }
+    let label = format!("{} agent{} running", running.len(), if running.len() == 1 { "" } else { "s" });
+    let resp = live_count(app, ui, &label);
+    if resp.clicked() {
+        app.menu_open.agents = !app.menu_open.agents;
+    }
+    let items: Vec<kit::MenuItem> = running
+        .iter()
+        .map(|(_, name, title)| kit::MenuItem::new(name.clone()).detail(kit::one_line(title, 60)))
+        .collect();
+    let mut open = app.menu_open.agents;
+    let picked = kit::menu(
+        ui.ctx(),
+        egui::Id::new("agents_menu"),
+        resp.rect,
+        kit::MenuSide::Below,
+        280.0,
+        &items,
+        &mut open,
+    );
+    app.menu_open.agents = open;
+    if let Some(i) = picked {
+        app.switch_session(running[i].0);
+    }
+}
+
+/// A header count of work running now: a live dot, the words, a chevron.
+fn live_count(app: &App, ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let t = app.theme;
+    let font = kit::font(13.0, Weight::Medium);
+    let galley =
+        ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, kit::col(t.alias.label[1])));
+    let (rect, resp) =
+        ui.allocate_exact_size(galley.size() + Vec2::new(44.0, 12.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::Rounding::same(sica_core::theme::tokens::RADIUS_PILL),
+            kit::cola(t.alias.hover),
+        );
+    }
+    kit::paint_state_dot(
+        ui.painter(),
+        Rect::from_center_size(egui::pos2(rect.min.x + 14.0, rect.center().y), Vec2::splat(8.0)),
+        kit::DotState::Ongoing,
+        &t,
+        ui.input(|i| i.time) as f32,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.min.x + 24.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        kit::col(t.alias.label[1]),
+    );
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(egui::pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(12.0)),
+        Icon::ChevronDown,
+        kit::col(t.alias.label[2]),
+    );
+    resp
 }
 
 fn jobs_action(app: &mut App, ui: &mut egui::Ui) {

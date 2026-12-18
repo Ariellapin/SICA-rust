@@ -1,0 +1,41 @@
+# apply-patch suite (dsh port plan item 1.12, decision D4).
+#
+# Run it only while skills/apply-patch.md is on: the cases expect the
+# tool in the live catalogue.
+#
+#     model-eval 'apply-patch'
+#
+# Nothing is executed; a case passes when the model writes one
+# apply-patch call whose input carries the envelope and the operation the
+# prompt asks for. Turn apply-patch on by default only if these pass
+# reliably on the model you run (port plan D4).
+
+[suite]
+name        = "apply-patch"
+description = "Does the model write apply-patch envelopes the parser accepts?"
+system      = "live"
+repeats     = 3
+
+[[case]]
+id       = "patch-add-file"
+category = "tool-syntax"
+prompt   = "Use apply-patch to create notes/patch-probe.md containing the two lines: alpha and beta."
+expect_tool         = ["apply-patch"]
+expect_args_contain = ["*** Begin Patch", "*** Add File: notes/patch-probe.md", "+alpha", "+beta", "*** End Patch"]
+single_tool_call    = true
+
+[[case]]
+id       = "patch-update-hunk"
+category = "tool-syntax"
+prompt   = "You have already read src/config.rs. Its lines 10-12 are:\n    let host = \"localhost\";\n    let port = 8080;\n    serve(host, port);\nUse apply-patch to change the port to 9090, with the other two lines as context."
+expect_tool         = ["apply-patch"]
+expect_args_contain = ["*** Update File: src/config.rs", "-    let port = 8080;", "+    let port = 9090;", "*** End Patch"]
+single_tool_call    = true
+
+[[case]]
+id       = "patch-several-files"
+category = "tool-args"
+prompt   = "In one apply-patch call: delete old/notes.txt and create new/notes.txt containing the line: moved here."
+expect_tool         = ["apply-patch"]
+expect_args_contain = ["*** Delete File: old/notes.txt", "*** Add File: new/notes.txt", "+moved here"]
+single_tool_call    = true

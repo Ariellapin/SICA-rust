@@ -19,7 +19,7 @@ const RECENT_WORKING_DIRS: usize = 5;
 
 /// Settings sections (§7.2). Settings is a modal, not a view — the sidebar
 /// has no view switch at all since UI-1.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
     General,
     Models,
@@ -27,6 +27,7 @@ pub enum SettingsTab {
     Agents,
     Memory,
     Integrations,
+    Tasks,
     /// The idealist's improvement tickets: what failed, why, and the fix.
     Issues,
     Diagnostics,
@@ -151,6 +152,8 @@ pub struct TrajectoryState {
     pub collapsed:  std::collections::HashSet<u64>,
     /// Timeline segments sized by real duration rather than equally.
     pub actual_duration: bool,
+    /// The per-turn statistics table in place of the ledger (plan 6.7).
+    pub turns_table: bool,
     /// Set when a row should be scrolled into view on the next frame — the
     /// Inspect pill's jump, and the "Load more" landing.
     pub scroll_to:  Option<u64>,
@@ -202,6 +205,19 @@ pub struct App {
     pub preset_menu: Option<egui::Rect>,
     /// Image open in the lightbox (§5.3): `(turn, index)`.
     pub lightbox: Option<(usize, usize)>,
+    /// Every scheduled task, as the backend last said.
+    pub scheduled_tasks: Vec<protocol::ScheduledTask>,
+    /// The task whose Delete was pressed once.
+    pub task_to_delete: Option<u64>,
+    /// Settings › Skills › Harness: what is typed and not saved, by key.
+    pub harness_drafts: std::collections::HashMap<&'static str, String>,
+    /// Limits were saved that the running backend was not started with.
+    pub harness_stale: bool,
+    /// The right-click menu of a file, when one is open (port plan 6.5).
+    pub file_menu: Option<crate::ui::chat::FileMenu>,
+    /// What the jobs whose rows are open last printed, keyed by session and
+    /// job id (port plan 6.6).
+    pub job_tails: std::collections::HashMap<(u64, String), JobTail>,
     /// Orchestrated runs of the open session (§6.11), keyed by the
     /// `ToolCall` seq they belong to. Live pushes and the session dump land
     /// in the same place, so a reload draws what the run drew.
@@ -226,8 +242,15 @@ pub struct App {
     pub theme_mode:            ThemeMode,
     pub theme_dark:            bool,
     pub content_px:            u8,
-    pub transcript_compact:    bool,
+    pub code_px:               u8,
+    pub terminal_px:           u8,
+    pub work_details:          crate::ui::chat::WorkDetails,
     pub busy_enter:            BusyEnter,
+    /// Sessions pinned above the groups, in pin order (port plan 6.3).
+    pub pinned_sessions:       Vec<u64>,
+    /// The `Ctrl+/` keyboard reference is open, and what it is filtered by.
+    pub shortcuts_open:        bool,
+    pub shortcuts_query:       String,
     pub reduce_motion:         bool,
     pub log_raw_llm:           bool,
     pub idealist_auto_apply_be: bool,
@@ -324,6 +347,8 @@ pub struct App {
     /// Integrations tab shows the newest one that names a server as that
     /// server's Failed reason.
     pub mcp_notes: Vec<String>,
+    /// What "Test" found per MCP server; `None` while it runs.
+    pub mcp_probes: std::collections::HashMap<String, Option<Result<Vec<String>, String>>>,
     /// The goal bar's inline objective editor, and its draft. `Some` only
     /// while the field is open; committing sends `/goal edit <text>`, which
     /// is a compare-and-set on the backend like every other goal mutation.
@@ -399,6 +424,8 @@ pub struct MenuOpen {
     pub working_dir: bool,
     pub model: bool,
     pub jobs: bool,
+    /// The header's running agents (port plan 6.10).
+    pub agents: bool,
     /// The header's reminder popover (harness §12.8).
     pub schedule: bool,
     pub goal: bool,
@@ -433,6 +460,15 @@ pub struct PendingQuestion {
     /// plan; the takeover then reads as "Plan review" with Approve / Refuse
     /// instead of a generic answer field.
     pub plan_review: bool,
+}
+
+/// The end of one background job's output, as its open row shows it.
+pub struct JobTail {
+    /// `None` until the backend has answered once.
+    pub text:     Option<String>,
+    pub status:   String,
+    pub running:  bool,
+    pub asked_at: std::time::Instant,
 }
 
 pub struct TokenMeter {
@@ -888,6 +924,22 @@ pub struct ChatState {
     /// summarizer round-trip still have to unwind — so the UI reports
     /// "Stopping…" rather than pretending the work already ended.
     pub interrupt_requested: bool,
+    /// The sidebar's archived view is open (port plan 3.4), and what it lists.
+    pub show_archived: bool,
+    pub archived_rows: Vec<protocol::SessionMeta>,
+    /// The session just archived from its menu, its title, and when: the
+    /// sidebar offers Undo for a few seconds (port plan 3.4).
+    pub undo_archive: Option<(u64, String, std::time::Instant)>,
+    /// For a fork, the index of the first turn of its own: the transcript
+    /// draws "Inherited history above" there (port plan 3.1). Equal to
+    /// `turns.len()` while the fork has none yet. Set from `SessionLoaded`.
+    pub inherited_divider: Option<usize>,
+    /// When Esc was last pressed over a running turn: a second press within
+    /// `composer::ESC_STOP_WINDOW` stops it (port plan 6.1).
+    pub last_escape: Option<f64>,
+    /// Which earlier prompt Up/Down has put in the draft, newest = 0 (port
+    /// plan 6.2). `None` once the draft is the user's own text again.
+    pub recall: Option<usize>,
     /// `true` while the backend is summarising older history to free context.
     /// Surfaced as a "COMPRESSING" marker in the status bar; the finished
     /// result lands in the transcript as a [`Notice`].
@@ -899,8 +951,13 @@ pub struct ChatState {
     /// Sessions with a turn in flight. `TurnStarted`/`TurnFinished` carry a
     /// session id, so a background session's dot is live too (§4.1).
     pub running_sessions: std::collections::HashSet<u64>,
-    /// Sessions blocked on a human (approval / question / plan review).
-    pub waiting_sessions: std::collections::HashSet<u64>,
+    /// Sessions blocked on a human, with what they wait for: "Approval",
+    /// "Plan review" or "Answer" — the word the sidebar row shows in place
+    /// of its time (port plan 6.3).
+    pub waiting_sessions: std::collections::HashMap<u64, &'static str>,
+    /// Sessions whose last turn ended in an error, until the next one
+    /// starts: the row's red mark (port plan 6.3).
+    pub failed_sessions: std::collections::HashSet<u64>,
     /// Sessions that completed a turn while not on screen; cleared on open.
     pub unseen_sessions: std::collections::HashSet<u64>,
     /// Queued-but-not-started messages, in the order they will run — the
@@ -1093,6 +1150,8 @@ pub struct Turn {
     /// (brain icon + `>`). Flipped to `true` when `TurnFinished` arrives, and
     /// historical turns from `SessionLoaded` start collapsed.
     pub reasoning_collapsed: bool,
+    /// What the person made of that row: `Some(open)` once they clicked it.
+    pub reasoning_open:     Option<bool>,
     /// Images attached to the user message that opened this turn (empty for
     /// assistant-only or tool-only turns). Each `Attachment` lazily uploads
     /// its bytes as an egui texture the first time it's rendered.
@@ -1168,6 +1227,7 @@ impl Turn {
             finish_reason: None,
             tool_chips: Vec::new(),
             reasoning_collapsed: false,
+            reasoning_open: None,
             images: Vec::new(),
             notice: None,
             queued: false,
@@ -1286,8 +1346,22 @@ pub struct ToolChip {
     /// happened. Live only: a reload rebuilds the row without them, which is
     /// what the durable `WorkflowRun` events are for.
     pub notes:        Vec<String>,
-    /// Body open/closed (§3.4). Rows start collapsed.
-    pub expanded:     bool,
+    /// Body open/closed (§3.4), once the person has clicked the row. Until
+    /// then the work-details mode decides.
+    pub expanded:     Option<bool>,
+}
+
+#[cfg(test)]
+impl ToolChip {
+    /// A running call of `name` with nothing else known about it.
+    pub fn named(name: &str) -> Self {
+        Self {
+            id: 0, log_seq: 0, parent_id: None, depth: 0, name: name.into(),
+            args_preview: String::new(), expectation: String::new(), finished: false,
+            ok: true, summary: String::new(), output: String::new(), args_json: String::new(),
+            duration_ms: 0, notes: Vec::new(), expanded: None,
+        }
+    }
 }
 
 impl App {
@@ -1350,7 +1424,12 @@ impl App {
             .content_px
             .clamp(tokens::CONTENT_MIN_PX, tokens::CONTENT_MAX_PX);
         let dark = theme_mode.is_dark(system_dark);
-        let theme = Theme { content_px, ..Theme::of(dark) };
+        let code_px = settings.code_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
+        let terminal_px = settings.terminal_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
+        let theme = Theme { content_px, code_px, terminal_px, ..Theme::of(dark) };
+        // `Ctrl +` / `Ctrl -` size the conversation (port plan 6.11), so egui
+        // must not also scale the whole window with them.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         crate::ui::fonts::install(ctx);
         Self::apply_visuals(ctx, &theme);
 
@@ -1382,6 +1461,12 @@ impl App {
 
             preset_menu: None,
             lightbox: None,
+            scheduled_tasks: Vec::new(),
+            task_to_delete: None,
+            harness_drafts: Default::default(),
+            harness_stale: false,
+            file_menu: None,
+            job_tails: Default::default(),
             runs: std::collections::HashMap::new(),
             onboarding_open: crate::ui::onboarding_wanted(
                 &providers,
@@ -1399,8 +1484,16 @@ impl App {
             theme_mode,
             theme_dark: dark,
             content_px,
-            transcript_compact: settings.transcript_compact,
+            code_px,
+            terminal_px,
+            work_details: crate::ui::chat::WorkDetails::from_settings(
+                settings.work_details.as_deref(),
+                settings.transcript_compact,
+            ),
             busy_enter: BusyEnter::parse(&settings.busy_enter),
+            pinned_sessions: settings.pinned_sessions.clone(),
+            shortcuts_open: false,
+            shortcuts_query: String::new(),
             reduce_motion: settings.reduce_motion,
             log_raw_llm: settings.log_raw_llm,
             idealist_auto_apply_be: settings.idealist_auto_apply_be,
@@ -1446,6 +1539,7 @@ impl App {
             memory_ui: MemoryUi::default(),
             memories: None,
             mcp_notes: Vec::new(),
+            mcp_probes: Default::default(),
             goal_edit: None,
             permission_mode: protocol::PermissionMode::default(),
             plan_active: false,
@@ -1473,11 +1567,39 @@ impl App {
         self.content_px = self
             .content_px
             .clamp(tokens::CONTENT_MIN_PX, tokens::CONTENT_MAX_PX);
+        self.code_px = self.code_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
+        self.terminal_px = self.terminal_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
         self.theme = Theme {
             content_px: self.content_px,
+            code_px: self.code_px,
+            terminal_px: self.terminal_px,
             ..Theme::of(self.theme_dark)
         };
         Self::apply_visuals(ctx, &self.theme);
+    }
+
+    /// `Ctrl +` / `Ctrl -` move the three conversation sizes one step each,
+    /// `Ctrl 0` puts them back (port plan 6.11).
+    pub fn text_size_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let press = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        if press(Key::Num0) {
+            self.content_px = tokens::CONTENT_DEFAULT_PX;
+            self.code_px = tokens::CODE_DEFAULT_PX;
+            self.terminal_px = tokens::CODE_DEFAULT_PX;
+        } else if press(Key::Plus) || press(Key::Equals) {
+            // `save_general` clamps each to its own range.
+            self.content_px += 1;
+            self.code_px += 1;
+            self.terminal_px += 1;
+        } else if press(Key::Minus) {
+            self.content_px -= 1;
+            self.code_px -= 1;
+            self.terminal_px -= 1;
+        } else {
+            return;
+        }
+        self.save_general(ctx);
     }
 
     /// Persist General-tab state without the status toast — those rows apply
@@ -1508,7 +1630,12 @@ impl App {
         };
         self.theme_mode = ThemeMode::parse(&s.theme_mode);
         self.content_px = s.content_px.clamp(tokens::CONTENT_MIN_PX, tokens::CONTENT_MAX_PX);
-        self.transcript_compact = s.transcript_compact;
+        self.code_px = s.code_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
+        self.terminal_px = s.terminal_px.clamp(tokens::CODE_MIN_PX, tokens::CODE_MAX_PX);
+        self.work_details = crate::ui::chat::WorkDetails::from_settings(
+            s.work_details.as_deref(),
+            s.transcript_compact,
+        );
         self.busy_enter = BusyEnter::parse(&s.busy_enter);
         self.reduce_motion = s.reduce_motion;
         self.layout.content_w = s.chat_content_width;
@@ -1635,14 +1762,7 @@ impl App {
         };
         let path = std::path::PathBuf::from(raw);
         if open.new_tab {
-            let cwd = self.session_workspace().1;
-            let rel = path.strip_prefix(&cwd).unwrap_or(&path);
-            let at = format!("@{}", rel.display().to_string().replace('\\', "/"));
-            if !self.chat.draft.is_empty() && !self.chat.draft.ends_with(' ') {
-                self.chat.draft.push(' ');
-            }
-            self.chat.draft.push_str(&at);
-            self.chat.draft.push(' ');
+            self.mention_path(&path);
             return;
         }
         if let Err(e) = crate::ui::open_path_public(&path) {
@@ -1650,13 +1770,53 @@ impl App {
         }
     }
 
+    /// Put `@path` in the composer, relative to the session's folder when the
+    /// file is inside it.
+    pub fn mention_path(&mut self, path: &std::path::Path) {
+        let cwd = self.session_workspace().1;
+        let rel = path.strip_prefix(&cwd).unwrap_or(path);
+        let at = format!("@{}", rel.display().to_string().replace('\\', "/"));
+        if !self.chat.draft.is_empty() && !self.chat.draft.ends_with(' ') {
+            self.chat.draft.push(' ');
+        }
+        self.chat.draft.push_str(&at);
+        self.chat.draft.push(' ');
+    }
+
+    /// The question `session_id` was waiting on is over without an answer
+    /// from here: it timed out, or its turn was stopped. What the person had
+    /// typed moves to the message box instead of disappearing with the card.
+    pub fn retire_question(&mut self, session_id: u64) {
+        let Some(q) = self.pending_question.take_if(|q| q.session_id == session_id) else {
+            return;
+        };
+        self.chat.waiting_sessions.remove(&session_id);
+        let typed = q.draft.trim();
+        if typed.is_empty() || session_id != self.chat.session_id {
+            return;
+        }
+        if !self.chat.draft.trim().is_empty() {
+            self.chat.draft.push_str("\n\n");
+        }
+        self.chat.draft.push_str(typed);
+        self.show_toast(
+            crate::ui::icons::Icon::Edit,
+            "The question closed — what you typed is in the message box",
+            5000,
+        );
+    }
+
     fn settings_snapshot(&self) -> Settings {
         Settings {
             theme_dark:             self.theme_dark,
             theme_mode:             self.theme_mode.as_str().to_string(),
             content_px:             self.content_px,
-            transcript_compact:     self.transcript_compact,
+            code_px:                self.code_px,
+            terminal_px:            self.terminal_px,
+            work_details:           Some(self.work_details.as_str().into()),
+            transcript_compact:     self.work_details.has_header(true),
             busy_enter:             self.busy_enter.as_str().to_string(),
+            pinned_sessions:        self.pinned_sessions.clone(),
             reduce_motion:          self.reduce_motion,
             chat_content_width:     self.layout.content_w,
             log_raw_llm:            self.log_raw_llm,
@@ -1802,7 +1962,7 @@ impl App {
         style.text_styles = [
             (TextStyle::Heading, FontId::new(16.0, medium.clone())),
             (TextStyle::Body, FontId::new(content, ui_font.clone())),
-            (TextStyle::Monospace, FontId::new(12.0, mono.clone())),
+            (TextStyle::Monospace, FontId::new(theme.code_px as f32 + 1.0, mono.clone())),
             (TextStyle::Button, FontId::new(14.0, medium.clone())),
             (TextStyle::Small, FontId::new(12.0, ui_font.clone())),
             (
@@ -1810,7 +1970,10 @@ impl App {
                 FontId::new(theme.content_secondary_px(), medium.clone()),
             ),
             (TextStyle::Name("content".into()), FontId::new(content, ui_font.clone())),
-            (TextStyle::Name("code-block".into()), FontId::new(11.0, mono.clone())),
+            (
+                TextStyle::Name("code-block".into()),
+                FontId::new(theme.code_px as f32, mono.clone()),
+            ),
             (TextStyle::Name("h1".into()), FontId::new(21.0 + theme.delta(), medium.clone())),
             (TextStyle::Name("h2".into()), FontId::new(19.0 + theme.delta(), medium.clone())),
             (TextStyle::Name("h3".into()), FontId::new(18.0 + theme.delta(), medium.clone())),
@@ -1911,6 +2074,7 @@ impl App {
                 updated_at: 0,
                 cwd: None,
                 scheduled: false,
+                child_of: None,
             });
         }
     }
@@ -1992,6 +2156,11 @@ impl App {
     /// Switch the active chat to `id`. Clears the on-screen turn buffer and
     /// asks the BE for the session's history; the response arrives as
     /// `UiEvent::SessionLoaded` and is rebuilt into `Vec<Turn>`.
+    /// The session `id` was delegated from, when it is an agent's own.
+    pub fn child_of(&self, id: u64) -> Option<&protocol::ChildOf> {
+        self.chat.sessions.iter().find(|s| s.id == id)?.child_of.as_ref()
+    }
+
     pub fn switch_session(&mut self, id: u64) {
         self.chat.pending_delete = None;
         // A fix prompt `auto_fix_session` left for this session goes into
@@ -2166,7 +2335,7 @@ impl App {
     pub fn remove_sessions(&mut self, ids: &[u64], request: fn(u64) -> Request) {
         self.chat.pending_delete = None;
         self.chat.row_menu = None;
-        if self.chat.sessions.iter().all(|s| ids.contains(&s.id)) {
+        if self.chat.sessions.iter().all(|s| ids.contains(&s.id) || s.child_of.is_some()) {
             self.send(UiCommand::SendRequest(Request::NewSession {
                 workspace_id: self.workspaces.of_session(self.chat.session_id),
             }));
@@ -2174,8 +2343,20 @@ impl App {
         for id in ids {
             self.send(UiCommand::SendRequest(request(*id)));
         }
-        self.chat.sessions.retain(|s| !ids.contains(&s.id));
-        if ids.contains(&self.chat.session_id) {
+        // The rows go now; the list that comes back puts back any the
+        // backend refused (an archive of a session with work running).
+        self.send(UiCommand::SendRequest(Request::ListSessions));
+        if self.chat.show_archived {
+            self.send(UiCommand::SendRequest(Request::ListArchivedSessions));
+        }
+        // A session's delegated agents leave with it, in the backend too.
+        let gone = |s: &SessionMeta| {
+            ids.contains(&s.id) || s.child_of.as_ref().is_some_and(|c| ids.contains(&c.session_id))
+        };
+        let active_gone = ids.contains(&self.chat.session_id)
+            || self.chat.sessions.iter().any(|s| s.id == self.chat.session_id && gone(s));
+        self.chat.sessions.retain(|s| !gone(s));
+        if active_gone {
             if let Some(next) = self.chat.sessions.first().map(|s| s.id) {
                 self.switch_session(next);
             }
@@ -2188,6 +2369,14 @@ impl App {
     pub fn interrupt_turn(&mut self) {
         let session_id = self.chat.session_id;
         self.chat.interrupt_requested = true;
+        self.send(UiCommand::SendRequest(Request::InterruptTurn { session_id }));
+    }
+
+    /// Stop the agent whose session is on screen. Its end comes back as
+    /// `ChildSessionChanged`, not `TurnFinished`, so the stopping flag
+    /// [`Self::interrupt_turn`] waits on is left alone.
+    pub fn interrupt_agent(&mut self) {
+        let session_id = self.chat.session_id;
         self.send(UiCommand::SendRequest(Request::InterruptTurn { session_id }));
     }
 
@@ -2236,6 +2425,7 @@ impl App {
                 self.push_log(kind, message);
             }
             UiEvent::BeStarted { pid } => {
+                self.harness_stale = false;
                 self.be_state.running = true;
                 self.be_state.pid = Some(pid);
                 self.be_state.last_error = None;
@@ -2257,6 +2447,9 @@ impl App {
                 self.push_log(LogKind::Build, "build: started".into());
             }
             UiEvent::BuildLine(line) => self.push_log(LogKind::Build, line),
+            UiEvent::McpProbed { name, result } => {
+                self.mcp_probes.insert(name, Some(result));
+            }
             UiEvent::BuildFinished { ok, duration_ms } => {
                 self.build_state.in_flight = false;
                 self.build_state.last_ok = Some(ok);
@@ -2297,6 +2490,7 @@ impl App {
                 self.send(UiCommand::SendRequest(Request::ListCatalog));
                 // The idealist's tickets, for the issue count under Settings.
                 self.send(UiCommand::SendRequest(Request::ListTickets));
+                self.send(UiCommand::SendRequest(Request::ListScheduledTasks));
                 // What went wrong on this side while nobody could hear it —
                 // a GUI panic last run, a backend that would not start.
                 for r in crate::fe_incident::drain() {
@@ -2394,6 +2588,7 @@ impl App {
                 let first_hop = !self.chat.running_sessions.contains(&session_id);
                 self.chat.running_sessions.insert(session_id);
                 self.chat.unseen_sessions.remove(&session_id);
+                self.chat.failed_sessions.remove(&session_id);
                 // A new turn retires the checklist (the projection clears
                 // on turn start; the log keeps the audit).
                 if session_id == self.chat.session_id {
@@ -2451,6 +2646,22 @@ impl App {
                     self.runs.insert(run.call_seq, run);
                 }
             }
+            UiEvent::ChildSessionChanged { session_id, running, ok } => {
+                if running {
+                    self.chat.running_sessions.insert(session_id);
+                    self.chat.failed_sessions.remove(&session_id);
+                } else {
+                    self.chat.running_sessions.remove(&session_id);
+                    if !ok {
+                        self.chat.failed_sessions.insert(session_id);
+                    }
+                    // Its transcript is not streamed; an open one is stale.
+                    if session_id == self.chat.session_id {
+                        self.send(UiCommand::SendRequest(Request::LoadSession { session_id }));
+                    }
+                }
+                self.send(UiCommand::SendRequest(Request::ListSessions));
+            }
             UiEvent::WorkspacesChanged { rows, ungrouped } => {
                 // A folder the user just added: open a session in it, which
                 // is the whole reason they added it. Matched by path — the
@@ -2503,6 +2714,9 @@ impl App {
                 // asked for. `TurnUsage` closes the request.
                 if session_id != self.chat.session_id {
                     self.chat.unseen_sessions.insert(session_id);
+                }
+                if finish_reason == "error" {
+                    self.chat.failed_sessions.insert(session_id);
                 }
                 if let Some(t) = self.active_turn_mut() {
                     t.finished = true;
@@ -2583,7 +2797,7 @@ impl App {
                         args_preview, expectation, args_json,
                         finished: false, ok: true, summary: String::new(),
                         output: String::new(), duration_ms: 0,
-                        expanded: false,
+                        expanded: None,
                         notes: Vec::new(),
                     });
                 }
@@ -2596,8 +2810,28 @@ impl App {
                         chip.summary = summary;
                         chip.output = output;
                         chip.duration_ms = duration_ms;
+                        // The call that asked is done, so nobody is
+                        // listening for an answer any more.
+                        if matches!(chip.name.as_str(), "ask-user" | "exit-plan-mode") {
+                            let asked_in = t.session_id;
+                            self.retire_question(asked_in);
+                        }
                     }
                 }
+            }
+            UiEvent::ScheduledTasks { tasks } => {
+                // A task may have opened a session the sidebar has not heard
+                // of, and the clock mark on a row follows the tasks.
+                if tasks != self.scheduled_tasks {
+                    self.send(UiCommand::SendRequest(Request::ListSessions));
+                }
+                self.scheduled_tasks = tasks;
+            }
+            UiEvent::JobTail { session_id, id, status, running, text } => {
+                self.job_tails.insert(
+                    (session_id, id),
+                    JobTail { text: Some(text), status, running, asked_at: std::time::Instant::now() },
+                );
             }
             UiEvent::LlmRetry { session_id, attempt, max, delay_ms, reason } => {
                 if session_id == self.chat.session_id {
@@ -2621,6 +2855,7 @@ impl App {
                 // pressed between two hops ends the request without a further
                 // `TurnFinished`, so the stopping flag is cleared here too.
                 self.chat.running_sessions.remove(&session_id);
+                self.retire_question(session_id);
                 if session_id == self.chat.session_id {
                     self.chat.interrupt_requested = false;
                 }
@@ -2716,7 +2951,7 @@ impl App {
                 // Last-updated order (§4.2). A session with no events yet
                 // falls back to its creation time rather than sorting last.
                 sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at.max(s.created_at)));
-                if sessions.is_empty() {
+                if !sessions.iter().any(|s| s.child_of.is_none()) {
                     // First-run case: ask the BE to mint a session so the user
                     // has something to type into.
                     self.send(UiCommand::SendRequest(Request::NewSession { workspace_id: None }));
@@ -2724,7 +2959,11 @@ impl App {
                 } else {
                     let has_active = sessions.iter().any(|s| s.id == self.chat.session_id);
                     if !has_active {
-                        let next = sessions[0].id;
+                        let next = sessions
+                            .iter()
+                            .find(|s| s.child_of.is_none())
+                            .map(|s| s.id)
+                            .unwrap_or(sessions[0].id);
                         self.switch_session(next);
                     } else if self.chat.turns.is_empty() {
                         // Initial sync after IPC reconnect: pull history so the
@@ -2746,6 +2985,9 @@ impl App {
                 };
                 self.provider_models.insert(base_url, entry);
             }
+            UiEvent::ArchivedSessions { sessions } => {
+                self.chat.archived_rows = sessions;
+            }
             UiEvent::SessionSearch { hits } => {
                 self.chat.search_hits = hits;
             }
@@ -2759,6 +3001,7 @@ impl App {
                         updated_at: 0,
                         cwd: None,
                         scheduled: false,
+                        child_of: None,
                     });
                 }
                 self.switch_session(id);
@@ -2790,6 +3033,13 @@ impl App {
                     return;
                 }
                 self.chat.turns = rebuild_turns(&session);
+                self.chat.inherited_divider = session.inherited_through.map(|th| {
+                    self.chat
+                        .turns
+                        .iter()
+                        .position(|t| t.user_seq.is_some_and(|s| s > th))
+                        .unwrap_or(self.chat.turns.len())
+                });
                 // Pagination (§3.6): a long session opens on its newest
                 // page; "Load earlier" walks back a page at a time.
                 self.chat.hidden_before = self.chat.turns.len().saturating_sub(PAGE_TURNS);
@@ -2883,7 +3133,7 @@ impl App {
                     LogKind::Event,
                     format!("approval requested: {skill} — {reason}"),
                 );
-                self.chat.waiting_sessions.insert(session_id);
+                self.chat.waiting_sessions.insert(session_id, "Approval");
                 self.pending_approval = Some(PendingApproval {
                     id, session_id, skill, args_preview, reason,
                 });
@@ -2895,7 +3145,9 @@ impl App {
                 let lowered = question.to_lowercase();
                 let plan_review = options.iter().any(|o| o.eq_ignore_ascii_case("approve"))
                     && (lowered.contains("plan") || options.len() <= 3);
-                self.chat.waiting_sessions.insert(session_id);
+                self.chat
+                    .waiting_sessions
+                    .insert(session_id, if plan_review { "Plan review" } else { "Answer" });
                 self.pending_question = Some(PendingQuestion {
                     id, session_id, question, detail,
                     picked: vec![false; options.len()],
@@ -3119,7 +3371,7 @@ fn rebuild_turns(session: &SessionDump) -> Vec<Turn> {
                     output: m.content.clone(),
                     args_json: m.tool_args_json.clone().unwrap_or_default(),
                     duration_ms: 0,
-                    expanded: false,
+                    expanded: None,
                     notes: Vec::new(),
                 });
             }

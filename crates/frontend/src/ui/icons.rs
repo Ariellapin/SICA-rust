@@ -69,6 +69,8 @@ pub enum Icon {
     /// Memory (v32): the header's session-memory panel, Settings › Memory
     /// and the memory tools' rows.
     Memory,
+    /// Quote a reply into the composer (dsh port plan 6.11).
+    Quote,
 }
 
 impl Icon {
@@ -255,6 +257,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Todo => {
             rect_stroke(0.14, 0.14, 0.86, 0.86, 0.14);
             poly(&[(0.30, 0.52), (0.44, 0.66), (0.72, 0.34)]);
+        }
+        Icon::Quote => {
+            line((0.18, 0.18), (0.18, 0.82));
+            line((0.36, 0.28), (0.84, 0.28));
+            line((0.36, 0.50), (0.84, 0.50));
+            line((0.36, 0.72), (0.64, 0.72));
         }
         Icon::Clock => {
             painter.circle_stroke(p(0.50, 0.54), 0.32 * w, s);

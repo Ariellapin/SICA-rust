@@ -64,6 +64,9 @@ pub struct ProviderConfig {
     /// Summariser attempts when compaction fails. 0 = default (1).
     #[serde(default)]
     pub compact_retries: u32,
+    /// dsh's short handoff summary in place of the eight sections.
+    #[serde(default)]
+    pub compact_handoff: bool,
     /// Retry every request failure, fatal ones included (dsh's
     /// `retry: { mode: always }`, harness §4.2) — for unattended runs.
     #[serde(default)]
@@ -170,6 +173,7 @@ impl ProviderConfig {
                 } else {
                     d.retries
                 },
+                handoff: self.compact_handoff,
             },
             retry_always: self.retry_always,
         }
@@ -247,6 +251,7 @@ pub(crate) fn defaults() -> Vec<ProviderConfig> {
         api_key: String::new(),
         temperature: default_temperature(),
         compact_retries: 0,
+        compact_handoff: false,
         retry_always: false,
         max_tokens: 0,
         context_window: 0,

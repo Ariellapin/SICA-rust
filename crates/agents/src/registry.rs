@@ -73,10 +73,16 @@ impl SkillRegistry {
         }
         near.truncate(4);
         if near.is_empty() {
-            format!(
-                "unknown skill `{name}` — nothing ran. Call only the skills listed in the \
-                 system prompt, by their exact names."
-            )
+            // Nothing close: hand over the whole list rather than send the
+            // model back to a system prompt it already misread (dsh:
+            // `unknown tool "X"; tools you can call directly: a, b, c`).
+            let mut all: Vec<&str> = self.by_name.keys().map(String::as_str).collect();
+            all.sort_unstable();
+            if all.is_empty() {
+                return format!("unknown skill `{name}` — nothing ran, and no skills are available.");
+            }
+            let list = all.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            format!("unknown skill `{name}` — nothing ran. The skills you can call are: {list}.")
         } else {
             let list = near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
             format!("unknown skill `{name}` — nothing ran. Did you mean {list}?")
@@ -93,6 +99,21 @@ impl SkillRegistry {
         for (name, skill) in &self.by_name {
             if !names.contains(&name.as_str()) {
                 out.by_name.insert(name.clone(), skill.clone());
+            }
+        }
+        out
+    }
+
+    /// The same catalogue, word for word, with `names` answering `refusal`
+    /// instead of running. For a forked child (port plan 4.3): it shares its
+    /// parent's prompt so the server can reuse it, which means a tool it may
+    /// not use is still listed.
+    pub fn refusing(&self, names: &[&str], refusal: &str) -> Self {
+        let mut out = self.clone();
+        for name in names {
+            if let Some(inner) = self.by_name.get(*name) {
+                let refused = Refused { inner: inner.clone(), refusal: refusal.to_string() };
+                out.by_name.insert(inner.name().to_string(), Arc::new(refused));
             }
         }
         out
@@ -326,6 +347,42 @@ fn bind_named(positional: &[String], optional: &[String], named: &[(String, Stri
 /// so one verbose file cannot crowd the prompt.
 pub const DESCRIPTION_CAP: usize = 500;
 
+/// A listed skill whose call is refused. See [`SkillRegistry::refusing`].
+struct Refused {
+    inner:   Arc<dyn Skill>,
+    refusal: String,
+}
+
+#[async_trait::async_trait]
+impl Skill for Refused {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn positional_args(&self) -> Vec<String> {
+        self.inner.positional_args()
+    }
+    fn optional_args(&self) -> Vec<String> {
+        self.inner.optional_args()
+    }
+    // Unlisted stays unlisted, or the copy would add it to the catalogue.
+    fn listed(&self) -> bool {
+        self.inner.listed()
+    }
+    async fn run(
+        &self,
+        _args: Value,
+        _ctx: crate::skill::SkillContext,
+    ) -> crate::skill::SkillOutcome {
+        crate::skill::SkillOutcome {
+            ok:      false,
+            summary: format!("`{}`: {}", self.inner.name(), self.refusal),
+        }
+    }
+}
+
 /// A skill's description as the model sees it: capped at
 /// [`DESCRIPTION_CAP`] characters.
 pub fn description_of(skill: &dyn Skill) -> String {
@@ -353,6 +410,22 @@ mod tests {
         async fn run(&self, _a: Value, _c: SkillContext) -> SkillOutcome {
             SkillOutcome { ok: true, summary: String::new() }
         }
+    }
+
+    /// A fork on its parent's prompt refuses `set-dialect`. The refusing copy
+    /// must not put a tool in the catalogue that the original keeps out.
+    #[test]
+    fn a_refused_skill_stays_unlisted() {
+        let mut reg = SkillRegistry::new();
+        reg.register(Arc::new(Tk));
+        reg.register(Arc::new(crate::dialect::SetDialect));
+        let name = crate::dialect::SET_DIALECT_NAME;
+        let refusing = reg.refusing(&[name], "not here");
+        assert!(refusing.by_name.contains_key(name));
+        assert_eq!(
+            refusing.catalogue_markdown_excluding(&[]),
+            reg.catalogue_markdown_excluding(&[])
+        );
     }
 
     #[test]
@@ -395,6 +468,13 @@ mod tests {
         assert!(m.contains("`edit-file`, `read-file`, `write-file`"), "{m}");
         let m = reg.unknown_skill_message("cargo");
         assert!(m.contains("nothing ran") && !m.contains("Did you mean"), "{m}");
+        // With nothing near, the whole list, in order.
+        assert!(
+            m.ends_with("The skills you can call are: `edit-file`, `glob`, `grep`, `read-file`, `run-cli`, `run-pwsh`, `write-file`."),
+            "{m}"
+        );
+        let m = SkillRegistry::new().unknown_skill_message("cargo");
+        assert!(m.ends_with("no skills are available."), "{m}");
     }
 
     #[test]

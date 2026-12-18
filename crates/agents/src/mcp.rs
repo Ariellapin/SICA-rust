@@ -29,6 +29,14 @@
 //! MCP server is somebody else's process; the harness must not be hostage
 //! to it.
 //!
+//! **On-demand servers** (dsh port plan 7.3). A hosted server can bring
+//! dozens of tools whose schemas alone are larger than a local model's
+//! window. With `tool_loading = "on-demand"` its tools are listed by name
+//! and one short line, and `mcp__<server>__load_tools` returns the full
+//! description and arguments of the ones the model names. They stay
+//! callable under their own names the whole time, so hooks and approval
+//! rules see the same calls either way, and the prompt never changes.
+//!
 //! Results are untrusted (`trusted() == false`): an MCP server returns text
 //! from wherever it fetched it.
 
@@ -68,7 +76,23 @@ pub struct ServerConfig {
     /// Set `false` to keep the file but not start the server.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub tool_loading: ToolLoading,
 }
+
+/// How a server's tools reach the prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolLoading {
+    /// Every description and schema, on every request.
+    #[default]
+    Full,
+    /// A name and one line each; the rest on request.
+    OnDemand,
+}
+
+/// Characters of description an on-demand tool is listed with.
+const SHORT_DESCRIPTION: usize = 160;
 
 fn default_true() -> bool {
     true
@@ -121,7 +145,7 @@ pub fn read_configs(dir: &Path) -> (Vec<(String, ServerConfig)>, Vec<String>) {
 /// of that server's tools.
 pub struct McpConnection {
     pub server: String,
-    service: rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    service: Service,
 }
 
 impl McpConnection {
@@ -131,10 +155,12 @@ impl McpConnection {
         let fut = self.service.call_tool(params);
         let result = match tokio::time::timeout(CALL_TIMEOUT, fut).await {
             Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(format!("{}/{tool} failed: {e}", self.server)),
+            Ok(Err(e)) => {
+                return Err(format!("{}/{tool} failed: {e}. {}", self.server, what_is_known(&e)))
+            }
             Err(_) => {
                 return Err(format!(
-                    "{}/{tool} timed out after {}s",
+                    "{}/{tool} timed out after {}s. {OUTCOME_UNKNOWN}",
                     self.server,
                     CALL_TIMEOUT.as_secs()
                 ));
@@ -147,6 +173,18 @@ impl McpConnection {
             return Err(text);
         }
         Ok(text)
+    }
+}
+
+const OUTCOME_UNKNOWN: &str = "Whether it took effect is not known: check before you call it again.";
+
+/// Whether a call that failed on the way can be repeated safely.
+fn what_is_known(e: &rmcp::ServiceError) -> &'static str {
+    use rmcp::ServiceError as E;
+    match e {
+        E::McpError(_) => "The server refused the call; nothing ran.",
+        E::TransportSend(_) => "The call never reached the server.",
+        _ => OUTCOME_UNKNOWN,
     }
 }
 
@@ -192,11 +230,92 @@ pub struct McpTool {
     schema:      Value,
     required:    Vec<String>,
     optional:    Vec<String>,
+    /// Listed by name and one line: the loader to name after a failure.
+    loader:      Option<String>,
+    short:       String,
 }
 
 impl McpTool {
     pub fn remote_name(&self) -> &str {
         &self.remote
+    }
+
+    fn list_on_demand(&mut self, loader: &str) {
+        let line = self.description.lines().next().unwrap_or("").trim();
+        self.short = line.chars().take(SHORT_DESCRIPTION).collect();
+        if line.chars().count() > SHORT_DESCRIPTION {
+            self.short.push('…');
+        }
+        self.loader = Some(loader.to_string());
+    }
+}
+
+/// `mcp__<server>__load_tools`: the full description and arguments of an
+/// on-demand server's tools.
+pub struct McpLoader {
+    name:        String,
+    description: String,
+    tools:       Vec<Arc<McpTool>>,
+}
+
+impl McpLoader {
+    fn new(server: &str, tools: Vec<Arc<McpTool>>) -> Self {
+        Self {
+            name: tool_name(server, "load_tools"),
+            description: format!(
+                "[{server}] Read what this server's tools do and which arguments they take. They \
+                 are listed by name only, so load the ones you need, separated by commas, before \
+                 you first call them."
+            ),
+            tools,
+        }
+    }
+
+    fn explain(&self, wanted: &str) -> Result<String, String> {
+        let mut out = Vec::new();
+        for name in wanted.split([',', ' ', '\n']).map(|n| n.trim_matches(['\'', '"', '`', '[', ']'])) {
+            if name.is_empty() {
+                continue;
+            }
+            let tool = self
+                .tools
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(name) || t.remote.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    let all: Vec<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
+                    format!("no tool `{name}` on this server. It has: {}", all.join(", "))
+                })?;
+            out.push(format!(
+                "## {}\n{}\n\nArguments (JSON Schema):\n{}",
+                tool.name, tool.description, tool.schema
+            ));
+        }
+        if out.is_empty() {
+            return Err("missing `tools` arg — name the tools to load".into());
+        }
+        Ok(out.join("\n\n"))
+    }
+}
+
+#[async_trait]
+impl Skill for McpLoader {
+    fn name(&self) -> &str { &self.name }
+    fn description(&self) -> &str { &self.description }
+    fn positional_args(&self) -> Vec<String> { vec!["tools".into()] }
+    fn verbatim(&self) -> bool { true }
+
+    async fn run(&self, args: Value, _ctx: SkillContext) -> SkillOutcome {
+        let wanted = match args.get("tools") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) => {
+                a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+            }
+            _ => String::new(),
+        };
+        match self.explain(&wanted) {
+            Ok(summary) => SkillOutcome { ok: true, summary },
+            Err(summary) => SkillOutcome { ok: false, summary },
+        }
     }
 }
 
@@ -238,7 +357,9 @@ pub fn split_args(schema: &Value) -> (Vec<String>, Vec<String>) {
 #[async_trait]
 impl Skill for McpTool {
     fn name(&self) -> &str { &self.name }
-    fn description(&self) -> &str { &self.description }
+    fn description(&self) -> &str {
+        if self.loader.is_some() { &self.short } else { &self.description }
+    }
     fn positional_args(&self) -> Vec<String> { self.required.clone() }
     fn optional_args(&self) -> Vec<String> { self.optional.clone() }
     fn timeout(&self) -> Duration { CALL_TIMEOUT + Duration::from_secs(10) }
@@ -247,7 +368,12 @@ impl Skill for McpTool {
     /// the registry's default all-strings shape would make a tool taking a
     /// number or an array uncallable.
     fn parameters_schema(&self) -> Option<Value> {
-        Some(self.schema.clone())
+        // An on-demand tool takes any object: its schema comes from the
+        // loader, and the server still checks what it is sent.
+        Some(match self.loader {
+            Some(_) => serde_json::json!({ "type": "object", "properties": {} }),
+            None => self.schema.clone(),
+        })
     }
 
     async fn run(&self, args: Value, _ctx: SkillContext) -> SkillOutcome {
@@ -263,16 +389,72 @@ impl Skill for McpTool {
         };
         match self.conn.call(&self.remote, arguments).await {
             Ok(text) => SkillOutcome { ok: true, summary: text },
-            Err(e) => SkillOutcome { ok: false, summary: e },
+            Err(mut summary) => {
+                if let Some(loader) = &self.loader {
+                    summary += &format!("\n(`{loader} '{}'` shows its arguments.)", self.remote);
+                }
+                SkillOutcome { ok: false, summary }
+            }
         }
     }
 }
+
+/// Start a server, list its tools by name and stop it again: what
+/// Settings › Integrations' "Test" does.
+pub async fn probe(name: &str, cfg: &ServerConfig) -> Result<Vec<String>, String> {
+    let (service, tools) = open(name, cfg).await?;
+    let names = tools.into_iter().map(|t| t.name.to_string()).collect();
+    let _ = service.cancel().await;
+    Ok(names)
+}
+
+type Service = rmcp::service::RunningService<rmcp::RoleClient, ()>;
 
 /// Connect to one server and turn its tools into skills.
 ///
 /// Every failure path returns `Err(String)`: the caller reports it and
 /// carries on. Nothing here is allowed to be fatal.
-pub async fn connect(name: &str, cfg: &ServerConfig) -> Result<Vec<Arc<McpTool>>, String> {
+pub async fn connect(name: &str, cfg: &ServerConfig) -> Result<Vec<Arc<dyn Skill>>, String> {
+    let (service, tools) = open(name, cfg).await?;
+    let conn = Arc::new(McpConnection { server: name.to_string(), service });
+    let on_demand = cfg.tool_loading == ToolLoading::OnDemand;
+    let loader = tool_name(name, "load_tools");
+    let tools: Vec<Arc<McpTool>> = tools
+        .into_iter()
+        .map(|t| {
+            let schema = Value::Object((*t.input_schema).clone());
+            let (required, optional) = split_args(&schema);
+            let description = match t.description.as_deref() {
+                Some(d) if !d.trim().is_empty() => format!("[{name}] {}", d.trim()),
+                // A tool with no description is still callable; naming its
+                // server is more use to the model than an empty string.
+                _ => format!("[{name}] {} (no description provided)", t.name),
+            };
+            let mut tool = McpTool {
+                conn: conn.clone(),
+                remote: t.name.to_string(),
+                name: tool_name(name, &t.name),
+                description,
+                schema,
+                required,
+                optional,
+                loader: None,
+                short: String::new(),
+            };
+            if on_demand {
+                tool.list_on_demand(&loader);
+            }
+            Arc::new(tool)
+        })
+        .collect();
+    let mut out: Vec<Arc<dyn Skill>> = tools.iter().map(|t| t.clone() as Arc<dyn Skill>).collect();
+    if on_demand {
+        out.push(Arc::new(McpLoader::new(name, tools)));
+    }
+    Ok(out)
+}
+
+async fn open(name: &str, cfg: &ServerConfig) -> Result<(Service, Vec<rmcp::model::Tool>), String> {
     use rmcp::ServiceExt;
     use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 
@@ -309,35 +491,13 @@ pub async fn connect(name: &str, cfg: &ServerConfig) -> Result<Vec<Arc<McpTool>>
         .map_err(|_| format!("mcp: {name} did not answer tools/list in time"))?
         .map_err(|e| format!("mcp: {name} tools/list failed: {e}"))?;
 
-    let conn = Arc::new(McpConnection { server: name.to_string(), service });
-    Ok(tools
-        .into_iter()
-        .map(|t| {
-            let schema = Value::Object((*t.input_schema).clone());
-            let (required, optional) = split_args(&schema);
-            let description = match t.description.as_deref() {
-                Some(d) if !d.trim().is_empty() => format!("[{name}] {}", d.trim()),
-                // A tool with no description is still callable; naming its
-                // server is more use to the model than an empty string.
-                _ => format!("[{name}] {} (no description provided)", t.name),
-            };
-            Arc::new(McpTool {
-                conn: conn.clone(),
-                remote: t.name.to_string(),
-                name: tool_name(name, &t.name),
-                description,
-                schema,
-                required,
-                optional,
-            })
-        })
-        .collect())
+    Ok((service, tools))
 }
 
 /// What a load produced: the skills to register, and everything the
 /// operator needs told.
 pub struct LoadReport {
-    pub tools:    Vec<Arc<McpTool>>,
+    pub tools:    Vec<Arc<dyn Skill>>,
     pub warnings: Vec<String>,
     /// `(server, tool count)` for the servers that came up.
     pub servers:  Vec<(String, usize)>,
@@ -354,7 +514,9 @@ pub async fn load_all(dir: &Path) -> LoadReport {
         }
         match connect(&name, &cfg).await {
             Ok(t) => {
-                servers.push((name, t.len()));
+                let loader = tool_name(&name, "load_tools");
+                let own = t.iter().filter(|s| s.name() != loader).count();
+                servers.push((name, own));
                 tools.extend(t);
             }
             Err(e) => warnings.push(e),
@@ -366,6 +528,11 @@ pub async fn load_all(dir: &Path) -> LoadReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Quiet;
+    impl crate::agent::EventSink for Quiet {
+        fn emit(&self, _ev: protocol::Event) {}
+    }
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -454,6 +621,66 @@ mod tests {
         assert_eq!(req, vec!["path".to_string()]);
         // Sorted, so the catalogue does not reshuffle between runs.
         assert_eq!(opt, vec!["depth".to_string(), "recursive".to_string()]);
+    }
+
+    /// A real server process speaking MCP over stdio, in one line of
+    /// PowerShell per message, so the on-demand path is tested through the
+    /// client and not around it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_on_demand_server_is_listed_short_and_explained_on_request() {
+        let dir = tempdir("ondemand");
+        let script = dir.join("server.ps1");
+        let long = "x".repeat(400);
+        std::fs::write(&script, format!(r#"
+while ($null -ne ($line = [Console]::In.ReadLine())) {{
+  $m = $line | ConvertFrom-Json
+  if ($null -eq $m.id) {{ continue }}
+  $r = switch ($m.method) {{
+    'initialize' {{ '{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"t","version":"1"}}}}' }}
+    'tools/list' {{ '{{"tools":[{{"name":"find","description":"Find things. {long}\nMore.","inputSchema":{{"type":"object","properties":{{"depth":{{"type":"integer"}}}},"required":["depth"]}}}}]}}' }}
+    default {{ '{{"content":[{{"type":"text","text":"found it"}}]}}' }}
+  }}
+  [Console]::Out.WriteLine('{{"jsonrpc":"2.0","id":' + ($m.id | ConvertTo-Json) + ',"result":' + $r + '}}')
+}}
+"#)).unwrap();
+        let cfg = |loading: &str| -> ServerConfig {
+            toml::from_str(&format!(
+                "command = \"powershell\"\nargs = [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\", \
+                 \"-File\", {:?}]\ntool_loading = \"{loading}\"\n",
+                script.display().to_string()
+            ))
+            .unwrap()
+        };
+        assert_eq!(probe("srv", &cfg("full")).await.unwrap(), ["find"]);
+
+        let skills = connect("srv", &cfg("on-demand")).await.unwrap();
+        let mut registry = crate::registry::SkillRegistry::new();
+        skills.iter().for_each(|s| registry.register(s.clone()));
+        let listed = registry.catalogue_markdown();
+        assert!(listed.contains("mcp__srv__find") && !listed.contains(&long), "{listed}");
+        assert!(!registry.tools_json().to_string().contains("integer"));
+
+        let run = |name: &str, args: Value| {
+            let skill = registry.get(name).unwrap();
+            let ctx = SkillContext { sub: crate::ToolSubAgent::root(Arc::new(Quiet)) };
+            async move { skill.run(args, ctx).await }
+        };
+        let loaded = run("mcp__srv__load_tools", serde_json::json!({ "tools": "find" })).await;
+        assert!(loaded.ok && loaded.summary.contains(&long) && loaded.summary.contains("integer"));
+        let missing = run("mcp__srv__load_tools", serde_json::json!({ "tools": "fnd" })).await;
+        assert!(!missing.ok && missing.summary.contains("mcp__srv__find"), "{}", missing.summary);
+        let called = run("mcp__srv__find", serde_json::json!({ "depth": 2 })).await;
+        assert_eq!((called.ok, called.summary.as_str()), (true, "found it"));
+        drop((registry, skills));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_call_says_whether_it_may_have_run() {
+        let refused = rmcp::ErrorData::invalid_params("bad", None);
+        assert!(what_is_known(&rmcp::ServiceError::McpError(refused)).contains("nothing ran"));
+        assert!(what_is_known(&rmcp::ServiceError::TransportClosed).contains("not known"));
     }
 
     #[test]

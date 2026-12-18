@@ -11,9 +11,13 @@ Invocation (JSON-fenced form preferred — the arguments contain newlines):
     ```
 
 Behaviour:
-- `old` must match the file **exactly once**, byte for byte (indentation and
-  newlines included). `read-file` first — its line-numbered output tells you
-  the exact text.
+- `old` must match the file **exactly once**, character for character
+  (indentation and spaces included). `read-file` first — its line-numbered
+  output tells you the exact text.
+- Line endings are matched for you: write `\n` between lines whether the
+  file uses LF or CRLF. The file keeps its own line endings.
 - 0 matches or more than 1 match is an error; include more surrounding lines
   in `old` to make it unique.
+- Optional `"replace_all": true` replaces every occurrence of `old` instead
+  (renaming a variable through a file).
 - The result shows the changed region with line numbers so you can verify it.

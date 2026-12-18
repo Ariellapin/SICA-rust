@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Default prompt-budget occupancy (percent) at which the backend folds older
 /// history into an LLM-written summary instead of letting the trimmer amputate
@@ -42,11 +42,16 @@ pub struct CompactPolicy {
     /// Extra attempts when the summariser returns nothing usable or is cut
     /// off by `max_tokens` (a truncated summary is discarded, never kept).
     pub retries: u32,
+    /// Ask for dsh's short handoff summary instead of the eight headed
+    /// sections (dsh port plan 2.6, decision R3) — the second arm of the
+    /// A/B that decides which one a local model keeps facts with.
+    #[serde(default)]
+    pub handoff: bool,
 }
 
 impl Default for CompactPolicy {
     fn default() -> Self {
-        Self { threshold_pct: COMPACT_TRIGGER_PCT, retain_pct: 16, max_tokens: 8192, retries: 1 }
+        Self { threshold_pct: COMPACT_TRIGGER_PCT, retain_pct: 16, max_tokens: 8192, retries: 1, handoff: false }
     }
 }
 
@@ -411,13 +416,26 @@ pub enum Request {
     /// Give a session a title of the user's own. The auto-titler only fires
     /// while the title is still the one it wrote, so this pins it.
     RenameSession { session_id: u64, title: String },
+    /// Move a session to another working directory (v35, port plan 3.2).
+    /// Refused while it runs a turn or when the folder does not exist.
+    SetSessionFolder { session_id: u64, cwd: std::path::PathBuf },
     /// Copy a session's *completed* turns into a fresh session — the same cut
     /// `subagent-fork` uses, so an in-flight turn never crosses. Answers
     /// `SessionCreated` with the new id.
-    ForkSession   { session_id: u64 },
+    /// Fork at the last completed turn, or — with `before_seq` — just
+    /// before that user message (dsh port plan 3.1, v35).
+    ForkSession   { session_id: u64, before_seq: Option<u64> },
     /// Hide a session from the list. The log stays on disk; unlike
     /// `DeleteSession` nothing is lost.
-    ArchiveSession { session_id: u64 },
+    /// Archive a session. Refused while it has work running — a turn,
+    /// background jobs, reminders — unless `stop`, which ends that work
+    /// through its normal paths first (v35, port plan 3.4).
+    ArchiveSession { session_id: u64, stop: bool },
+    /// Undo an archive (v35, port plan 3.4).
+    UnarchiveSession { session_id: u64 },
+    /// The archived sessions, for the sidebar's archived view. Answered by
+    /// `ArchivedSessions`.
+    ListArchivedSessions,
     /// Substring search over every session's stored messages. Answers
     /// `SearchSessions`.
     SearchSessions { query: String },
@@ -521,6 +539,11 @@ pub enum Request {
     /// what is durable so far.
     SessionStats { session_id: u64 },
 
+    /// The end of a background job's output, for its open row in the
+    /// transcript. Unlike the model's `job-output` it reads without
+    /// consuming: the model still gets everything.
+    JobTail { session_id: u64, id: String },
+
     /// Point the backend's *default* working directory — the folder an
     /// Ungrouped session is created in — at `path` without a restart
     /// (harness §3.9, UI §7.2). `None` resets it to the app's own root.
@@ -531,7 +554,15 @@ pub enum Request {
     /// Rate one assistant message (harness §3.7): `rating` is `1`, `-1` or
     /// `0` to clear. Log-only — the model never sees it — and useful as a
     /// label for `model-eval` later.
-    RateMessage { session_id: u64, seq: u64, rating: i8, note: Option<String> },
+    /// `category` (one of [`FEEDBACK_CATEGORIES`]) or `note` on a poor
+    /// rating also files a ticket.
+    RateMessage {
+        session_id: u64,
+        seq:        u64,
+        rating:     i8,
+        category:   Option<String>,
+        note:       Option<String>,
+    },
 
     // Frontend telemetry — feeds the idealist's classifier.
     ReportFrontendError { module: String, message: String, traceback: Option<String> },
@@ -574,6 +605,12 @@ pub enum Request {
     /// reports through `SessionMemoryUpdate` — or `Error` saying why
     /// nothing will run.
     RefreshSessionMemory { session_id: u64 },
+    /// Ask for the scheduled tasks (v35, port plan Wave 5). Answers `Ok`;
+    /// the list comes as `ScheduledTasksChanged`, like every later change.
+    ListScheduledTasks,
+    /// Pause, resume, run or delete a task. `rev` is the revision the person
+    /// was looking at: a task that changed since is refused.
+    ScheduledTaskAction { id: u64, rev: u64, action: TaskAction },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +623,7 @@ pub enum Response {
     SessionList    { sessions: Vec<SessionMeta> },
     /// Content-search hits, newest first, capped by the backend.
     SessionSearch  { hits: Vec<SessionHit> },
+    ArchivedSessions { sessions: Vec<SessionMeta> },
     SessionCreated { id: u64 },
     SessionLoaded  { session: SessionDump },
     /// The whole workspace projection. It is small — one row per registered
@@ -620,6 +658,15 @@ pub enum Response {
         /// One row per turn, oldest first.
         outline:     Vec<TurnRowDump>,
         through_seq: u64,
+    },
+    /// Answer to `JobTail`. `status` is `gone` for a job this backend does
+    /// not know, which is every job of an earlier run of the app.
+    JobTail {
+        session_id: u64,
+        id:         String,
+        status:     String,
+        running:    bool,
+        text:       String,
     },
     /// Every improvement ticket, newest `last_seen` first.
     Tickets { tickets: Vec<TicketSummary> },
@@ -872,6 +919,49 @@ pub struct TurnRowDump {
     pub ts_start:        i64,
     pub ts_end:          i64,
     pub tool_calls:      u32,
+    /// The turn's statistics row (v35).
+    #[serde(default)]
+    pub perf:            TurnPerf,
+}
+
+/// One turn's cost and timing, summed over its hops from the log's
+/// `TokenUsage` and tool rows (dsh port plan 6.7). Zero where the log does
+/// not say: a provider that sends no usage, a log older than the fields.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnPerf {
+    /// Prompt tokens of the turn's last hop: how full the context was.
+    pub context:  u32,
+    /// Prompt tokens summed over the hops (the cache-hit denominator).
+    pub prompt:   u32,
+    /// Completion tokens summed over the hops.
+    pub output:   u32,
+    /// Prompt tokens the server took from its cache, summed.
+    pub cached:   u32,
+    /// Whether any hop reported a cache reading. A server that never does
+    /// has no hit rate, which is not the same as a rate of 0%.
+    pub cache_reported: bool,
+    /// First hop's request to first token.
+    pub ttft_ms:  u64,
+    /// The model's time over all hops, request out to stream end.
+    pub model_ms: u64,
+    /// The generating part of `model_ms` (each hop's time after its first
+    /// token): the denominator of output speed.
+    pub gen_ms:   u64,
+    /// Tool time: each call's dispatch to its result, summed.
+    pub tool_ms:  u64,
+}
+
+impl TurnPerf {
+    /// Token-weighted cache hit, percent: cached over prompt across hops.
+    pub fn cache_hit_pct(&self) -> Option<u32> {
+        (self.cache_reported && self.prompt > 0)
+            .then(|| (u64::from(self.cached) * 100 / u64::from(self.prompt)) as u32)
+    }
+
+    /// Output tokens per second of generation.
+    pub fn output_speed(&self) -> Option<f32> {
+        (self.gen_ms > 0 && self.output > 0).then(|| self.output as f32 * 1000.0 / self.gen_ms as f32)
+    }
 }
 
 /// Which family a [`CatalogEntry`] belongs to. Drives the group headings in
@@ -922,6 +1012,19 @@ pub struct SessionMeta {
     /// list is non-empty, not that a live runtime will deliver it.
     #[serde(default)]
     pub scheduled: bool,
+    /// Set on a delegated agent's session (v35, port plan 4.1): the
+    /// sidebar nests it under its parent.
+    #[serde(default)]
+    pub child_of: Option<ChildOf>,
+}
+
+/// Which session delegated another, from which call, and under what name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildOf {
+    pub session_id: u64,
+    pub name:       String,
+    /// Seq of the parent's `ToolCall`.
+    pub call_seq:   u64,
 }
 
 /// One orchestrated run as the transcript draws it (UI guide §6.11):
@@ -1018,6 +1121,11 @@ pub struct SessionDump {
     /// The session's own memory (v32), when it has one.
     #[serde(default)]
     pub memory: Option<SessionMemoryDump>,
+    /// For a fork, the last seq it inherited: the transcript draws
+    /// "Inherited history above" after the last message at or before it
+    /// (v35, port plan 3.1).
+    #[serde(default)]
+    pub inherited_through: Option<u64>,
 }
 
 /// One active reminder as the frontend draws it (UI guide §6.10). Only
@@ -1034,6 +1142,81 @@ pub struct ScheduleDump {
     pub fire_at: i64,
     /// Interval for an `every` record; `None` for a one-shot.
     pub every_seconds: Option<u64>,
+}
+
+/// A task that sends its prompt on a schedule (v35, port plan Wave 5). The
+/// store on disk holds the same type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTask {
+    pub id: u64,
+    /// Goes up with every edit; an edit names the one it read.
+    pub rev: u64,
+    pub title: String,
+    pub prompt: String,
+    /// `DTSTART…` and `RRULE:…`, a line each.
+    pub rrule: String,
+    pub target: TaskTarget,
+    /// Where a session this task opens works.
+    pub cwd: std::path::PathBuf,
+    pub status: TaskStatus,
+    /// The next occurrence, unix seconds UTC. In the past: it is waiting
+    /// for its session, for the model, or for the app to be open.
+    pub next_at: Option<i64>,
+    /// "Run now" was asked for and has not happened yet.
+    #[serde(default)]
+    pub run_now: bool,
+    #[serde(default)]
+    pub last: Option<TaskDelivery>,
+    /// Why the app paused it.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// The order is the one a list is shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Active,
+    Paused,
+    /// Its rule has no further occurrence.
+    Ended,
+}
+
+/// Which session gets a task's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTarget {
+    ThisSession { session_id: u64 },
+    /// One new session, opened at the first delivery and used again.
+    NewOnce { session_id: Option<u64> },
+    /// A new session for every delivery.
+    New,
+}
+
+impl TaskTarget {
+    /// The session every further delivery goes to, when there is one.
+    pub fn session(&self) -> Option<u64> {
+        match self {
+            TaskTarget::ThisSession { session_id } => Some(*session_id),
+            TaskTarget::NewOnce { session_id } => *session_id,
+            TaskTarget::New => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDelivery {
+    pub occurrence_at: i64,
+    pub delivered_at: i64,
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskAction {
+    Pause,
+    Resume,
+    RunNow,
+    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1150,6 +1333,11 @@ pub enum Event {
         turn_id: u64,
         finish_reason: String,
     },
+
+    /// A delegated agent's session started or ended (v35, port plan 4.1).
+    /// Not `TurnStarted` / `TurnFinished`: those drive the request the
+    /// person is waiting on, and a child runs inside its parent's.
+    ChildSessionChanged { session_id: u64, parent: u64, running: bool, ok: bool },
 
     /// Emitted after the auto-title agent renames a session. Lets the FE
     /// sidebar update without polling `ListSessions`.
@@ -1421,6 +1609,8 @@ pub enum Event {
         session_id: u64,
         rows: Vec<ScheduleDump>,
     },
+    /// Every scheduled task, after any of them changed (v35).
+    ScheduledTasksChanged { tasks: Vec<ScheduledTask> },
     /// A session's memory changed (v32) — the keeper updated it, the model
     /// remembered something for this session, or a person edited it — or
     /// was pushed on session load. `None` means it has none.
@@ -1725,3 +1915,14 @@ mod tests {
         matches!(back.payload, Payload::Event(Event::LlmStateChanged { .. }));
     }
 }
+
+/// What a poor rating can be about (dsh port plan 7.4): id and label.
+pub const FEEDBACK_CATEGORIES: [(&str, &str); 7] = [
+    ("task-result", "Wrong or incomplete result"),
+    ("instruction-following", "Ignored instructions"),
+    ("product-interaction", "Confusing to use"),
+    ("service-stability", "Errors or hangs"),
+    ("resource-cost", "Too slow or costly"),
+    ("security-privacy-permission", "Safety or privacy"),
+    ("other", "Something else"),
+];

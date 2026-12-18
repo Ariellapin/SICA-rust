@@ -20,7 +20,7 @@ use crate::supervisor::UiCommand;
 use crate::ui::icons::Icon;
 use crate::ui::kit::{self, Level, Weight};
 
-use super::{open_path, reveal_path, row, section};
+use super::{open_path, reveal_path, row, section, set_toml_key};
 
 pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     let t = app.theme;
@@ -99,7 +99,7 @@ fn switches(app: &mut App, ui: &mut egui::Ui) {
         cfg.inject,
     );
     if let Some((key, value)) = change {
-        match set_toml_bool(&path, key, value) {
+        match set_toml_key::<MemoryConfig>(&path, key, &value.to_string()) {
             Ok(()) => app.show_toast(Icon::Check, "Saved — applies from the next turn", 2500),
             Err(e) => app.show_toast(Icon::Warning, e, 6000),
         }
@@ -288,34 +288,6 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
-/// Set `key = value` in a TOML file, keeping every other line — comments
-/// included — as the person wrote it. Creates the file when it is absent.
-fn set_toml_bool(path: &Path, key: &str, value: bool) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut written = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let is_key = trimmed
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if is_key && !written {
-            out.push_str(&format!("{key} = {value}"));
-            written = true;
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if !written {
-        out.push_str(&format!("{key} = {value}\n"));
-    }
-    // A write that would leave the file unreadable is refused: the backend
-    // would fall back to the defaults and the switch would lie.
-    toml::from_str::<MemoryConfig>(&out).map_err(|e| format!("memory.toml would not parse: {e}"))?;
-    sica_core::atomic::atomic_write(path, out.as_bytes()).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,11 +300,11 @@ mod tests {
         let path = dir.join("memory.toml");
 
         // Absent file: created with just the key.
-        set_toml_bool(&path, "inject", false).unwrap();
+        set_toml_key::<MemoryConfig>(&path, "inject", "false").unwrap();
         assert!(!MemoryConfig::load_from(&path).0.inject);
 
         std::fs::write(&path, "# mine\nidle_seconds = 10\ninject = false\n").unwrap();
-        set_toml_bool(&path, "inject", true).unwrap();
+        set_toml_key::<MemoryConfig>(&path, "inject", "true").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# mine") && text.contains("idle_seconds = 10"), "{text}");
         assert_eq!(text.matches("inject").count(), 1, "{text}");
@@ -341,7 +313,7 @@ mod tests {
 
         // A key that merely starts with the name is another key.
         std::fs::write(&path, "session_summary_x = 1\n").unwrap();
-        set_toml_bool(&path, "session_summary", false).unwrap();
+        set_toml_key::<MemoryConfig>(&path, "session_summary", "false").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("session_summary_x = 1") && text.contains("session_summary = false"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);

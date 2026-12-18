@@ -21,12 +21,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use sica_core::retain::{utf8_head, utf8_tail};
 use sica_core::retain::{head_tail, notice};
 
-/// Outputs longer than this (in bytes) are spilled.
+/// Outputs longer than this (in bytes) are spilled. The default of
+/// `limits::spill_kib`.
 pub const SPILL_THRESHOLD: usize = 48 * 1024;
 /// Bytes of the original kept at the front of the digest.
-pub const HEAD_BYTES: usize = 4096;
-/// Bytes of the original kept at the end of the digest.
-pub const TAIL_BYTES: usize = 1024;
+pub const HEAD_BYTES: usize = 2560;
+/// Bytes of the original kept at the end of the digest. As many as the
+/// head: the end of a build or a test run is where its failure is, and a
+/// 1 KiB tail (against a 4 KiB head) often cut the error message itself.
+/// dsh gives each end half the inline budget for the same reason.
+pub const TAIL_BYTES: usize = 2560;
 
 /// Write `text` under `base/<label>/` and return the file path. `label` is
 /// the session id in production; tests pass a temp dir as `base`.

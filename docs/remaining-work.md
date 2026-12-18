@@ -88,31 +88,11 @@ newest-first and does not accept the drag. The backend's
 
 ## Medium items
 
-### M1. `harness.toml` and an editable Skills › Harness tab (UI §7.2)
+### M1. `harness.toml` and an editable Skills › Harness tab (UI §7.2) — **done**
 
-The Harness tab (`crates/frontend/src/ui/settings/skills.rs`) lists
-constants read-only. Make them settings:
-
-1. Define `HarnessConfig` in `agents` with `serde` defaults equal to today's
-   constants: shell timeout (`Skill::timeout`), stdout/stderr cap,
-   `spill::SPILL_THRESHOLD`, `compact::PRUNE_THRESHOLD` and the 80/16
-   `CompactPolicy`, `jobs::OUTPUT_CAP` / `READ_CAP`, `guard::THRESHOLDS`,
-   the parallel pool cap, `MAX_TOOL_HOPS`, `registry::DESCRIPTION_CAP`.
-2. Load it from `sica-settings/harness.toml` at backend start via
-   `sica_core::paths::settings_dir()`; a malformed file is a `LogLine` and
-   the defaults apply (same stance as hooks, MCP and web).
-3. Thread it through `ChatHub` and the `ToolSubAgent` constructor instead
-   of the constants. Keep the constants as the `Default` impl so tests do
-   not change.
-4. Frontend: the tab edits the values and writes the file with
-   `sica_core::atomic::atomic_write`; the existing settings watcher
-   (`watcher.rs`, `is_settings_path`) already covers `sica-settings/`, so
-   add a `Request::ReloadHarnessConfig` (protocol bump) that the FE sends
-   after a write, or have the backend watch the file itself.
-
-Compaction thresholds affect replay recordings; keep the defaults
-identical and add a test that `HarnessConfig::default()` equals the old
-constants.
+Shipped 2026-12-18 as `agents::limits` (port plan 6.8). Left as constants: the
+80/16 compaction shares, `jobs::READ_CAP`, `guard::THRESHOLDS`, the parallel
+pool cap and `registry::DESCRIPTION_CAP`.
 
 ### M2. Lazy session bodies (harness §3.8)
 
@@ -239,6 +219,6 @@ Reference: `sandbox/sandbox`, `sandbox/sandbox-policy`,
 ## Suggested order
 
 1. S1 → S2 → S3 → S4 (one short session; S3 is the only protocol bump).
-2. M1, then M2.
+2. M2 (M1 is done).
 3. L1, then L2 (L2 reuses L1's owner-scoped registry shape), then L3.
 4. L4 last, on a machine where the ACL behaviour can be checked by hand.

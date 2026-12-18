@@ -33,12 +33,14 @@ pub fn shell_command(command: &str) -> Command {
     {
         let mut c = Command::new("cmd");
         c.raw_arg("/S /C").raw_arg(format!("\"{command}\""));
+        crate::env_guard::scrub(&mut c);
         c
     }
     #[cfg(not(windows))]
     {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", command]);
+        crate::env_guard::scrub(&mut c);
         c
     }
 }
@@ -58,10 +60,40 @@ pub fn pwsh_command(command: &str) -> (Command, &'static str) {
     let mut c = Command::new(exe);
     c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     match long_command_file(command) {
-        Some(path) => c.arg(run_file_line(&path)),
-        None => c.arg(command),
+        Some(path) => c.arg(format!("{PWSH_UTF8_PREAMBLE}{}", run_file_line(&path))),
+        None if must_open_the_script(command) => c.arg(command),
+        None => c.arg(format!("{PWSH_UTF8_PREAMBLE}{command}")),
     };
+    crate::env_guard::scrub(&mut c);
     (c, exe)
+}
+
+/// Run ahead of every PowerShell command so that what it prints is UTF-8.
+///
+/// Windows PowerShell 5.1 writes redirected output in the console's code
+/// page, and the skills decode it as UTF-8: an em dash arrived as `-` and a
+/// Hebrew letter as one invalid byte, so the model read text the command
+/// never printed. `[Console]::OutputEncoding` is what PowerShell encodes its
+/// own output with and decodes a native command's output with;
+/// `$OutputEncoding` is what it pipes *to* a native command. The `try` is
+/// for a process with no console at all, where the first assignment throws:
+/// the command then runs as it did before. Each gets its own encoder
+/// without a byte-order mark — `$OutputEncoding = [Console]::OutputEncoding`
+/// put a BOM in front of text piped to `findstr`. No single quote in here:
+/// [`run_file_line`]'s path is the first quoted thing on the line.
+const PWSH_UTF8_PREAMBLE: &str = "try { [Console]::OutputEncoding = \
+     [System.Text.UTF8Encoding]::new($false) } catch {}; \
+     $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ";
+
+/// A command whose first statement PowerShell requires to be first:
+/// `using namespace …` ("A 'using' statement must appear before any other
+/// statements in a script"), a `param(…)` block, a `#requires` line. It is
+/// run as written, without [`PWSH_UTF8_PREAMBLE`] in front of it.
+fn must_open_the_script(command: &str) -> bool {
+    let head = command.trim_start().to_ascii_lowercase();
+    head.starts_with("using ")
+        || head.starts_with("#requires")
+        || head.strip_prefix("param").is_some_and(|rest| rest.trim_start().starts_with('('))
 }
 
 /// The longest PowerShell command passed on the command line, in UTF-16
@@ -225,10 +257,20 @@ pub fn timeout_message(limit: std::time::Duration, max: std::time::Duration) -> 
         String::new()
     };
     format!(
-        "timeout after {}s\n--- hint ---\nthe command was stopped and its output is lost. \
-         Narrow it (a smaller folder, fewer files), {longer}start it with a \
+        "timeout after {}s\n--- hint ---\nthe command was stopped; what it printed before \
+         that is below. Narrow it (a smaller folder, fewer files), {longer}start it with a \
          `'background=true'` argument and read what it prints with job-output.",
         limit.as_secs()
+    )
+}
+
+/// What a call whose command became a background job tells the model.
+pub fn promoted_message(id: &str) -> String {
+    format!(
+        "the command is still running as job `{id}` — do not start it again. You will \
+         be told when it finishes. To wait for it, call `job-output '{id}' 'wait=true'` \
+         (not a sleep); `job-output '{id}'` reads what it printed since, and \
+         `job-kill '{id}'` stops it."
     )
 }
 
@@ -752,6 +794,61 @@ mod tests {
         // `exit` still sets the exit code.
         let (mut cmd, _) = pwsh_command(&format!("# {}\nexit 3", "x".repeat(PWSH_INLINE_MAX)));
         assert_eq!(cmd.output().await.unwrap().status.code(), Some(3));
+    }
+
+    /// What PowerShell prints reaches the skill as UTF-8 whatever the
+    /// console's code page is. On a cp862 console an em dash used to arrive
+    /// as `-` and a Hebrew letter as the lone byte 0x99.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_output_is_utf8() {
+        // Each PowerShell gets a hidden console of its own, with the
+        // system's code page, as under the backend (the frontend starts it
+        // with CREATE_NO_WINDOW). Inheriting the test runner's console
+        // would make the result depend on the terminal: on a UTF-8 console
+        // (chcp 65001) Windows PowerShell 5.1 puts a byte-order mark in
+        // front of text piped to a native command, with or without the
+        // preamble.
+        async fn run(command: &str) -> std::process::Output {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let (mut cmd, _) = pwsh_command(command);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.output().await.expect("spawn")
+        }
+        let utf8 = |out: std::process::Output| String::from_utf8(out.stdout).expect("utf-8");
+        let text = "\u{2014}\u{5e9}\u{e9}";
+        assert_eq!(utf8(run("[string][char]0x2014 + [char]0x05E9 + [char]0xE9").await).trim_end(), text);
+
+        // Text piped to a native command, and what that command prints.
+        let piped = run("[string][char]0x2014 + [char]0x05E9 + [char]0xE9 | findstr /R .").await;
+        assert_eq!(utf8(piped).trim_end(), text);
+        let piped = run("'a' | findstr .; 'print(2)' | findstr .").await;
+        assert_eq!(utf8(piped), "a\r\nprint(2)\r\n", "no byte-order mark in front of piped text");
+
+        // The exit code is still the command's own.
+        assert_eq!(run("exit 7").await.status.code(), Some(7));
+        assert_eq!(run("Get-Item C:\\no-such-file-here").await.status.code(), Some(1));
+
+        // A command saved to a file because of its length prints UTF-8 too.
+        let long = format!("# {}\n[string][char]0x2014", "x".repeat(PWSH_INLINE_MAX));
+        assert_eq!(utf8(run(&long).await).trim_end(), "\u{2014}");
+    }
+
+    /// PowerShell refuses a `using` statement that is not the script's
+    /// first, so such a command runs as written.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_statement_that_must_come_first_still_does() {
+        for first in ["using namespace System.Text", "USING namespace System.Text", "#requires -Version 5", "param ($x = 1)"] {
+            assert!(must_open_the_script(&format!("  {first}\n1")), "{first}");
+        }
+        for other in ["$using = 1", "Get-Item .", "parameters", "# a comment"] {
+            assert!(!must_open_the_script(other), "{other}");
+        }
+        let (mut cmd, _) = pwsh_command("using namespace System.Text\n[Encoding]::UTF8.WebName");
+        let out = cmd.output().await.expect("spawn");
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "utf-8");
     }
 
     #[cfg(windows)]

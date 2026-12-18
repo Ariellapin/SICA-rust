@@ -34,6 +34,7 @@ use crate::guard::RepeatTracker;
 use crate::skill::SkillOutcome;
 
 /// Decision of one `pre_execute` listener.
+#[derive(Debug)]
 pub enum PreDecision {
     Allow,
     /// Allow, and put `extra_context` in front of the model after the
@@ -101,8 +102,20 @@ impl PermissionPolicy {
             skill,
             crate::builtins::WRITE_FILE_NAME
                 | crate::builtins::EDIT_FILE_NAME
+                | crate::patch::APPLY_PATCH_NAME
                 | "skill-creator"
         )
+    }
+
+    /// The paths a write skill's call writes: its `path`, or every path an
+    /// `apply-patch` input names.
+    fn write_paths(call: &CallView<'_>) -> Vec<String> {
+        if call.skill == crate::patch::APPLY_PATCH_NAME {
+            return crate::patch::input_arg(call.args)
+                .map(|input| crate::patch::touched(input).into_iter().map(|(p, _)| p).collect())
+                .unwrap_or_default();
+        }
+        call.args.get("path").and_then(|v| v.as_str()).map(str::to_string).into_iter().collect()
     }
 
     fn is_shell_skill(skill: &str) -> bool {
@@ -143,7 +156,8 @@ impl ToolPolicy for PermissionPolicy {
                 if Self::is_write_skill(call.skill) {
                     // Writes must stay inside the workspace. A missing path
                     // is left to the skill's own error (it names the arg).
-                    if let Some(path) = call.args.get("path").and_then(|v| v.as_str()) {
+                    for path in Self::write_paths(call) {
+                        let path = path.as_str();
                         match crate::builtins::resolve(&self.workspace_root, path) {
                             Ok(resolved) if !resolved.starts_with(&self.workspace_root) => {
                                 return PreDecision::Deny {
@@ -242,11 +256,60 @@ impl ReadBeforeEdit {
         let path = args.get("path").and_then(|v| v.as_str())?;
         crate::builtins::resolve(&self.root, path).ok()
     }
+
+    fn observe(&self, resolved: PathBuf) {
+        if let Ok(bytes) = std::fs::read(&resolved) {
+            self.seen.lock().unwrap().insert(resolved, Self::digest(&bytes));
+        }
+    }
+
+    /// `apply-patch` updates and deletes files the way `edit-file` does, so
+    /// each one must have been read, at its current version. A file it
+    /// creates needs no read; if one is already there, the patch's own
+    /// check refuses it.
+    fn check_patch(&self, args: &Value) -> PreDecision {
+        let Some(input) = crate::patch::input_arg(args) else {
+            return PreDecision::Allow; // the skill's own error names the arg
+        };
+        let mut unread = Vec::new();
+        let mut changed = Vec::new();
+        for (path, must_exist) in crate::patch::touched(input) {
+            let Ok(resolved) = crate::builtins::resolve(&self.root, &path) else { continue };
+            let Some(current) = std::fs::read(&resolved).ok().map(|b| Self::digest(&b)) else {
+                continue;
+            };
+            if !must_exist {
+                continue;
+            }
+            match self.seen.lock().unwrap().get(&resolved) {
+                None => unread.push(resolved.display().to_string()),
+                Some(seen) if *seen != current => changed.push(resolved.display().to_string()),
+                _ => {}
+            }
+        }
+        if unread.is_empty() && changed.is_empty() {
+            return PreDecision::Allow;
+        }
+        let mut reason = String::from("nothing was changed — ");
+        if !unread.is_empty() {
+            reason.push_str(&format!("read these files first: {}", unread.join(", ")));
+        }
+        if !changed.is_empty() {
+            if !unread.is_empty() {
+                reason.push_str("; ");
+            }
+            reason.push_str(&format!("these changed on disk since you read them: {}", changed.join(", ")));
+        }
+        PreDecision::Deny { reason }
+    }
 }
 
 #[async_trait]
 impl ToolPolicy for ReadBeforeEdit {
     async fn pre_execute(&self, call: &CallView<'_>) -> PreDecision {
+        if call.skill == crate::patch::APPLY_PATCH_NAME {
+            return self.check_patch(call.args);
+        }
         if call.skill != crate::builtins::WRITE_FILE_NAME
             && call.skill != crate::builtins::EDIT_FILE_NAME
         {
@@ -289,11 +352,17 @@ impl ToolPolicy for ReadBeforeEdit {
                 || call.skill == crate::builtins::EDIT_FILE_NAME)
         {
             if let Some(resolved) = self.resolved(call.args) {
-                if let Ok(bytes) = std::fs::read(&resolved) {
-                    self.seen
-                        .lock()
-                        .unwrap()
-                        .insert(resolved, Self::digest(&bytes));
+                self.observe(resolved);
+            }
+        }
+        // A patch observes every file it leaves behind. A failed commit may
+        // have written some of them; those are observed too, as they are.
+        if call.skill == crate::patch::APPLY_PATCH_NAME {
+            if let Some(input) = crate::patch::input_arg(call.args) {
+                for (path, _) in crate::patch::touched(input) {
+                    if let Ok(resolved) = crate::builtins::resolve(&self.root, &path) {
+                        self.observe(resolved);
+                    }
                 }
             }
         }
@@ -342,7 +411,13 @@ impl ToolPolicy for RepeatReminder {
         call: &CallView<'_>,
         outcome: &SkillOutcome,
     ) -> PostDecision {
-        let extra = self.observe(call.skill, call.args).into_iter().collect();
+        let extra = self
+            .tracker
+            .lock()
+            .unwrap()
+            .observe_outcome(call.skill, call.args, outcome.ok)
+            .into_iter()
+            .collect();
         PostDecision::Accept {
             summary: outcome.summary.clone(),
             extra_context: extra,
@@ -547,6 +622,51 @@ mod tests {
         let n = json!({"path": "new.txt", "content": "x"});
         let d = p.pre_execute(&view("write-file", &n, "")).await;
         assert!(matches!(d, PreDecision::Allow));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `apply-patch` answers to the same rules for every file it names: an
+    /// update or delete needs a read at the current version, a new file
+    /// needs none, and in workspace-write mode every path stays inside.
+    #[tokio::test]
+    async fn a_patch_is_checked_for_every_path_it_names() {
+        let root = std::env::temp_dir().join(format!("rbe-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+1\n*** Delete File: b.txt\n*** Add File: c.txt\n+3\n*** End Patch";
+        let args = json!({ "input": patch });
+        let skill = crate::patch::APPLY_PATCH_NAME;
+
+        let p = ReadBeforeEdit::new(root.clone());
+        let d = p.pre_execute(&view(skill, &args, "")).await;
+        assert!(
+            matches!(&d, PreDecision::Deny { reason } if reason.contains("read these files first")
+                && reason.contains("a.txt") && reason.contains("b.txt") && !reason.contains("c.txt")),
+            "{d:?}"
+        );
+        p.post_execute(&view("read-file", &json!({"path": "a.txt"}), ""), &ok()).await;
+        p.post_execute(&view("read-file", &json!({"path": "b.txt"}), ""), &ok()).await;
+        assert!(matches!(p.pre_execute(&view(skill, &args, "")).await, PreDecision::Allow));
+        std::fs::write(root.join("b.txt"), "changed\n").unwrap();
+        let d = p.pre_execute(&view(skill, &args, "")).await;
+        assert!(matches!(&d, PreDecision::Deny { reason } if reason.contains("changed on disk")), "{d:?}");
+
+        // After the patch runs, what it left behind counts as seen.
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        std::fs::write(root.join("c.txt"), "3\n").unwrap();
+        p.post_execute(&view(skill, &args, ""), &ok()).await;
+        let again = json!({ "input": "*** Begin Patch\n*** Update File: c.txt\n@@\n-3\n+three\n*** End Patch" });
+        assert!(matches!(p.pre_execute(&view(skill, &again, "")).await, PreDecision::Allow));
+
+        let w = PermissionPolicy { mode: PermissionMode::WorkspaceWrite, workspace_root: root.clone() };
+        let outside = json!({ "input": "*** Begin Patch\n*** Add File: ../x.txt\n+x\n*** End Patch" });
+        assert!(matches!(w.pre_execute(&view(skill, &outside, "")).await, PreDecision::Deny { .. }));
+        assert!(matches!(w.pre_execute(&view(skill, &args, "")).await, PreDecision::Allow));
+        let ro = PermissionPolicy { mode: PermissionMode::ReadOnly, workspace_root: root.clone() };
+        assert!(matches!(ro.pre_execute(&view(skill, &args, "")).await, PreDecision::Deny { .. }));
+        assert!(matches!(PlanModePolicy { active: true }.pre_execute(&view(skill, &args, "")).await, PreDecision::Deny { .. }));
         let _ = std::fs::remove_dir_all(&root);
     }
 

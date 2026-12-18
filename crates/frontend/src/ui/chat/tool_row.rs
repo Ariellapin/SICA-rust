@@ -90,12 +90,14 @@ fn draw_one(
         summary_of(chip, state)
     };
     let title = title_of(&chip.name);
-    let expanded = chip.expanded;
-    // Collapsed edit/write rows carry `+A -R` in mono, like dsh's `.diffStat`.
-    let stat = diff_stat(chip);
-    let suffix = stat
-        .as_ref()
-        .map(|s| (s.as_str(), kit::col(t.alias.label[3])));
+    let expanded =
+        chip.expanded.unwrap_or(chip.finished && app.work_details.bodies_open());
+    // Collapsed edit/write rows carry `+A -R` in mono, like dsh's
+    // `.diffStat`; a command that failed carries its exit code.
+    let exit = failed_exit(chip);
+    let stat = exit.map(|code| format!("exit {code}")).or_else(|| diff_stat(chip));
+    let ink = if exit.is_some() { t.alias.error } else { t.alias.label[3] };
+    let suffix = stat.as_ref().map(|s| (s.as_str(), kit::col(ink)));
 
     let out = kit::disclosure_row(
         ui,
@@ -107,13 +109,17 @@ fn draw_one(
         suffix,
     );
     let resp = out.response.on_hover_text(hover_of(chip));
+    if let Some(path) = file_of(chip) {
+        let full = app.session_workspace().1.join(path);
+        super::file_menu::on_secondary(app, &resp, full, true);
+    }
     if out.clicked || resp.clicked() {
         if let Some(c) = app.chat.turns[turn_idx]
             .tool_chips
             .iter_mut()
             .find(|c| c.id == chip.id)
         {
-            c.expanded = !expanded;
+            c.expanded = Some(!expanded);
         }
     }
 
@@ -129,10 +135,37 @@ fn draw_one(
             .then(|| app.runs.get(&chip.log_seq).cloned())
             .flatten();
         let mut action = None;
+        // The agent this call started, whose conversation is a session of
+        // its own (port plan 4.1).
+        let agent = (chip.log_seq != 0)
+            .then(|| {
+                app.chat.sessions.iter().find_map(|s| {
+                    let c = s.child_of.as_ref()?;
+                    (c.session_id == app.chat.session_id && c.call_seq == chip.log_seq)
+                        .then(|| (s.id, c.name.clone()))
+                })
+            })
+            .flatten();
+        let mut open_agent = None;
         indented(ui, 22.0, &t, |ui| {
             body(ui, &chip, state, run.as_ref());
+            if let Some(job) = job_of(&chip) {
+                job_tail(app, ui, job);
+            }
+            if let Some((id, name)) = &agent {
+                let label = format!("Open {name}");
+                if kit::button(ui, &label, kit::Variant::Outline, kit::Size::Sm)
+                    .on_hover_text("The agent's own conversation")
+                    .clicked()
+                {
+                    open_agent = Some(*id);
+                }
+            }
             action = row_actions(ui, &chip, &t);
         });
+        if let Some(id) = open_agent {
+            app.switch_session(id);
+        }
         match action {
             Some(RowAction::Inspect(seq)) => app.inspect_event(seq),
             Some(RowAction::Details) => {
@@ -152,10 +185,289 @@ fn draw_one(
         .collect();
     if !kids.is_empty() && depth < 4 {
         indented(ui, 22.0, &t, |ui| {
-            for j in kids {
-                draw_one(app, ui, turn_idx, chips, j, depth + 1);
+            let mut rest = &kids[..];
+            while let Some(&first) = rest.first() {
+                let n = alike(chips, rest);
+                if n > 1 {
+                    draw_alike(app, ui, turn_idx, chips, &rest[..n], depth + 1);
+                } else {
+                    draw_one(app, ui, turn_idx, chips, first, depth + 1);
+                }
+                rest = &rest[n.max(1)..];
             }
         });
+    }
+}
+
+/// What a row of its kind is called; a tool without a title of its own goes
+/// by its name.
+fn kind_name(skill: &str) -> &str {
+    match title_of(skill) {
+        "Tool call" => skill,
+        title => title,
+    }
+}
+
+/// How many of the leading `rows` are finished, successful calls of one
+/// kind. An agent's twenty reads are one fact until someone asks.
+fn alike(chips: &[ToolChip], rows: &[usize]) -> usize {
+    let Some(first) = rows.first().map(|&i| &chips[i]) else { return 0 };
+    rows.iter()
+        .map(|&i| &chips[i])
+        .take_while(|c| c.finished && c.ok && kind_name(&c.name) == kind_name(&first.name))
+        .count()
+}
+
+/// `Read ×3 · a.rs, b.rs, c.rs`, opening into the rows themselves.
+fn draw_alike(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    turn_idx: usize,
+    chips: &[ToolChip],
+    rows: &[usize],
+    depth: u8,
+) {
+    let first = &chips[rows[0]];
+    let id = egui::Id::new(("alike", app.chat.session_id, turn_idx, first.id));
+    let open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(id))
+        .unwrap_or(app.work_details.bodies_open());
+    let names: Vec<String> =
+        rows.iter().map(|&i| summary_of(&chips[i], ToolState::Ok)).collect();
+    let out = kit::disclosure_row(
+        ui,
+        Leading::Icon(Icon::for_skill(&first.name)),
+        &format!("{} ×{}", kind_name(&first.name), rows.len()),
+        &kit::one_line(&names.join(", "), 200),
+        open,
+        false,
+        None,
+    );
+    if out.clicked {
+        ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+    }
+    if open {
+        for &i in rows {
+            draw_one(app, ui, turn_idx, chips, i, depth);
+        }
+    }
+}
+
+/// `Read src/main.rs` — a call in a few words, for the header its row is
+/// folded behind.
+pub fn headline(chip: &ToolChip, stopping: bool) -> String {
+    let summary = summary_of(chip, state_of(chip, stopping));
+    format!("{} {}", kind_name(&chip.name), kit::one_line(&summary, 60))
+}
+
+/// The tool's own text, or the outcome where that is all there is.
+fn result_of(chip: &ToolChip) -> &str {
+    if chip.output.is_empty() { &chip.summary } else { &chip.output }
+}
+
+/// The exit code of a command that failed.
+fn failed_exit(chip: &ToolChip) -> Option<i32> {
+    if !chip.finished || !matches!(chip.name.as_str(), "run-cli" | "run-pwsh") {
+        return None;
+    }
+    parse_shell(result_of(chip)).map(|sh| sh.exit).filter(|code| *code != 0)
+}
+
+/// The file a call was about, as the model named it.
+fn file_of(chip: &ToolChip) -> Option<String> {
+    if !matches!(chip.name.as_str(), "read-file" | "write-file" | "edit-file") {
+        return None;
+    }
+    let path = args_of(chip).get("path")?.as_str()?.trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
+/// The job a command became: it was started in the background, or it outran
+/// its time limit and went on there. Both results name it in backticks.
+fn job_of(chip: &ToolChip) -> Option<&str> {
+    if !chip.finished || !chip.ok || !matches!(chip.name.as_str(), "run-cli" | "run-pwsh") {
+        return None;
+    }
+    let named = ["started job `", "moved to background job `"]
+        .iter()
+        .find_map(|lead| result_of(chip).split_once(lead))?
+        .1;
+    named.split_once('`').map(|(id, _)| id)
+}
+
+/// What a job printed last, read again every second while it runs (port
+/// plan 6.6). Reading it here takes nothing from the model.
+fn job_tail(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+    let session_id = app.chat.session_id;
+    let key = (session_id, id.to_string());
+    let due = match app.job_tails.get(&key) {
+        None => true,
+        Some(tail) => tail.running && tail.asked_at.elapsed() >= EVERY,
+    };
+    if due && app.ipc_state.connected {
+        app.job_tails
+            .entry(key.clone())
+            .and_modify(|tail| tail.asked_at = std::time::Instant::now())
+            .or_insert_with(|| crate::app::JobTail {
+                text: None,
+                status: String::new(),
+                running: true,
+                asked_at: std::time::Instant::now(),
+            });
+        app.send(crate::supervisor::UiCommand::SendRequest(protocol::Request::JobTail {
+            session_id,
+            id: id.to_string(),
+        }));
+    }
+    let Some(tail) = app.job_tails.get(&key) else { return };
+    if tail.running {
+        ui.ctx().request_repaint_after(EVERY);
+    }
+    let Some(text) = &tail.text else { return };
+    if tail.status == "gone" {
+        kit::footnote(ui, &format!("{id} belonged to an earlier run of the app; its output is gone."));
+        return;
+    }
+    kit::footnote(ui, &format!("{id} · {}", tail.status));
+    ui.add_space(2.0);
+    job_card(ui, id, if text.trim().is_empty() { "No output yet" } else { text.trim_end() });
+    ui.add_space(4.0);
+}
+
+/// A job's output, capped at 224 px and kept at its end, where a running
+/// command writes.
+fn job_card(ui: &mut egui::Ui, id: &str, text: &str) {
+    let t = kit::theme(ui);
+    egui::Frame::none()
+        .fill(kit::col(t.alias.code_block))
+        .stroke(egui::Stroke::new(
+            sica_core::theme::tokens::HAIRLINE,
+            Level::L1.color(&t),
+        ))
+        .rounding(egui::Rounding::same(sica_core::theme::tokens::RADIUS_CARD))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_source(ui.id().with(("job", id)))
+                .max_height(224.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let text = kit::mono(text, t.terminal_px as f32, kit::col(t.alias.label[0]));
+                    ui.add(egui::Label::new(text).wrap());
+                });
+        });
+}
+
+/// What `ask-user` asked and what the person said, from the call's own
+/// arguments and result — so a reload shows it as well.
+struct Answered {
+    question: String,
+    detail:   String,
+    options:  Vec<String>,
+    answer:   String,
+}
+
+impl Answered {
+    fn of(chip: &ToolChip) -> Option<Self> {
+        if chip.name != "ask-user" || !chip.finished || !chip.ok {
+            return None;
+        }
+        let answer = result_of(chip).strip_prefix("User answered: ")?.trim().to_string();
+        let args = args_of(chip);
+        let text = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        Some(Self {
+            question: text("question"),
+            detail: text("detail"),
+            options: args
+                .get("options")
+                .and_then(agents::control::array_arg)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            answer,
+        })
+    }
+
+    /// Several picks come back joined by `; `, as `control::joined_answer`
+    /// wrote them.
+    fn chose(&self, option: &str) -> bool {
+        self.answer == option || self.answer.split("; ").any(|part| part == option)
+    }
+}
+
+/// The question and the answer under it, right-aligned like any other thing
+/// the person said. Draws nothing for any other call.
+pub fn answered(ui: &mut egui::Ui, chip: &ToolChip) {
+    let Some(q) = Answered::of(chip) else { return };
+    let t = kit::theme(ui);
+    ui.add_space(6.0);
+    let avail = ui.available_width();
+    let width = (avail * 0.70 - 32.0).max(148.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail, 0.0),
+        egui::Layout::right_to_left(egui::Align::Min),
+        |ui| {
+            egui::Frame::none()
+                .fill(kit::col(t.alias.bubble))
+                .rounding(egui::Rounding::same(sica_core::theme::tokens::RADIUS_BUBBLE))
+                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                .show(ui, |ui| {
+                    // Laid out here for the reason `draw_user` gives: a
+                    // label in this right-to-left row would not wrap.
+                    let galleys = [
+                        (&q.question, 12.0, t.alias.label[2]),
+                        (&q.answer, t.content_px as f32, t.alias.label[0]),
+                    ]
+                    .map(|(text, size, ink)| {
+                        let font = kit::font(size, Weight::Regular);
+                        ui.fonts(|f| f.layout(text.clone(), font, kit::col(ink), width))
+                    });
+                    let w = galleys.iter().fold(0.0f32, |w, g| w.max(g.size().x));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            for galley in galleys {
+                                ui.add(egui::Label::new(galley));
+                            }
+                        },
+                    );
+                });
+        },
+    );
+    ui.add_space(4.0);
+}
+
+/// The card as it was asked, read-only: every option, the picked ones
+/// ticked, and the answer when it was typed instead.
+fn answered_card(ui: &mut egui::Ui, q: &Answered) {
+    let t = kit::theme(ui);
+    let line = |ui: &mut egui::Ui, text: &str, size: f32, weight, ink| {
+        ui.add(egui::Label::new(kit::txt(text, size, weight, kit::col(ink))).wrap());
+    };
+    line(ui, &q.question, 14.0, Weight::Medium, t.alias.label[0]);
+    if !q.detail.is_empty() {
+        line(ui, &q.detail, 12.0, Weight::Regular, t.alias.label[2]);
+    }
+    ui.add_space(4.0);
+    for option in &q.options {
+        let chosen = q.chose(option);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            if chosen {
+                crate::ui::icons::paint(ui.painter(), rect, Icon::Check, kit::col(t.alias.business));
+            }
+            let ink = if chosen { t.alias.label[0] } else { t.alias.label[2] };
+            line(ui, option, 13.0, Weight::Regular, ink);
+        });
+    }
+    if !q.options.iter().any(|o| q.chose(o)) {
+        line(ui, &format!("Answer: {}", q.answer), 13.0, Weight::Regular, t.alias.label[0]);
     }
 }
 
@@ -360,7 +672,9 @@ fn state_of(chip: &ToolChip, stopping: bool) -> ToolState {
 /// the most identifying argument — a path, a pattern, a command — taken from
 /// the rendered call text.
 fn summary_of(chip: &ToolChip, state: ToolState) -> String {
-    if state == ToolState::Error {
+    // A failed command is named by the command: its first output line is
+    // `exit=1`, and the capsule at the end of the row says that.
+    if state == ToolState::Error && failed_exit(chip).is_none() {
         let first = chip
             .summary
             .lines()
@@ -444,9 +758,11 @@ fn body(
     }
     // What the tool itself produced. Older sessions (and harness controls)
     // carry only the outcome, which is then the same text.
-    let out = if chip.output.is_empty() { &chip.summary } else { &chip.output };
+    let out = result_of(chip);
     let args = args_of(chip);
-    if let Some(edit) = parse_edit(chip, &args) {
+    if let Some(q) = Answered::of(chip) {
+        answered_card(ui, &q);
+    } else if let Some(edit) = parse_edit(chip, &args) {
         diff_block(ui, chip, &edit);
     } else if let Some(term) = parse_shell(out) {
         terminal_block(ui, chip, &term);
@@ -579,7 +895,7 @@ fn diff_block(ui: &mut egui::Ui, chip: &ToolChip, edit: &Edit) {
                         ui.add(
                             egui::Label::new(kit::mono(
                                 format!("- {line}"),
-                                11.0,
+                                t.code_px as f32,
                                 kit::col(t.alias.error),
                             ))
                             .wrap(),
@@ -589,7 +905,7 @@ fn diff_block(ui: &mut egui::Ui, chip: &ToolChip, edit: &Edit) {
                         ui.add(
                             egui::Label::new(kit::mono(
                                 format!("+ {line}"),
-                                11.0,
+                                t.code_px as f32,
                                 kit::col(t.alias.success),
                             ))
                             .wrap(),
@@ -652,6 +968,7 @@ fn parse_shell(text: &str) -> Option<Shell> {
 /// Prompt row + output, capped at 224 px like dsh's terminal block.
 fn terminal_block(ui: &mut egui::Ui, chip: &ToolChip, sh: &Shell) {
     let t = kit::theme(ui);
+    let size = t.terminal_px as f32;
     let command = args_of(chip)
         .get("command")
         .and_then(|v| v.as_str())
@@ -675,9 +992,9 @@ fn terminal_block(ui: &mut egui::Ui, chip: &ToolChip, sh: &Shell) {
                     10.0,
                 );
                 ui.add_space(6.0);
-                kit::label(ui, kit::mono("$", 11.0, kit::col(t.alias.label[3])));
+                kit::label(ui, kit::mono("$", size, kit::col(t.alias.label[3])));
                 ui.add(
-                    egui::Label::new(kit::mono(&command, 11.0, kit::col(t.alias.label[0])))
+                    egui::Label::new(kit::mono(&command, size, kit::col(t.alias.label[0])))
                         .wrap(),
                 );
             });
@@ -688,17 +1005,17 @@ fn terminal_block(ui: &mut egui::Ui, chip: &ToolChip, sh: &Shell) {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if sh.stdout.is_empty() && sh.stderr.is_empty() {
-                        kit::label(ui, kit::mono("No output", 11.0, kit::col(t.alias.label[3])));
+                        kit::label(ui, kit::mono("No output", size, kit::col(t.alias.label[3])));
                     }
                     if !sh.stdout.is_empty() {
                         ui.add(
-                            egui::Label::new(kit::mono(&sh.stdout, 11.0, kit::col(t.alias.label[0])))
+                            egui::Label::new(kit::mono(&sh.stdout, size, kit::col(t.alias.label[0])))
                                 .wrap(),
                         );
                     }
                     if !sh.stderr.is_empty() {
                         ui.add(
-                            egui::Label::new(kit::mono(&sh.stderr, 11.0, kit::col(t.alias.error)))
+                            egui::Label::new(kit::mono(&sh.stderr, size, kit::col(t.alias.error)))
                                 .wrap(),
                         );
                     }
@@ -775,6 +1092,69 @@ mod tests {
             Some("crates/frontend/src/app.rs".to_string())
         );
         assert_eq!(first_quoted("job-list"), None);
+    }
+
+    fn done(name: &str, args: &str, output: &str) -> ToolChip {
+        ToolChip {
+            finished: true,
+            args_json: args.into(),
+            output: output.into(),
+            ..ToolChip::named(name)
+        }
+    }
+
+    #[test]
+    fn a_failed_command_is_named_by_the_command_and_its_exit_code() {
+        let mut chip = done("run-cli", "{}", "exit=3\n--- stdout ---\n\n--- stderr ---\nno\n");
+        chip.ok = false;
+        chip.args_preview = "run-cli 'cargo test'".into();
+        assert_eq!(failed_exit(&chip), Some(3));
+        assert_eq!(summary_of(&chip, ToolState::Error), "cargo test");
+        chip.output = "exit=0\n--- stdout ---\nok\n".into();
+        assert_eq!(failed_exit(&chip), None);
+    }
+
+    #[test]
+    fn a_command_that_became_a_job_names_it() {
+        let started = done("run-cli", "{}", "started job `cli-3` in the background: cargo build");
+        assert_eq!(job_of(&started), Some("cli-3"));
+        let moved = done(
+            "run-pwsh",
+            "{}",
+            "exit=running\n[still running after 30s; moved to background job `pwsh-1`]",
+        );
+        assert_eq!(job_of(&moved), Some("pwsh-1"));
+        assert_eq!(job_of(&done("run-cli", "{}", "exit=0\n")), None);
+    }
+
+    #[test]
+    fn an_answered_question_reads_back_from_its_call() {
+        let chip = done(
+            "ask-user",
+            r#"{"question":"Which?","options":"[\"Red\",\"Blue\",\"Green\"]","multi":"true"}"#,
+            "User answered: Red; Green; and a bit of grey",
+        );
+        let q = Answered::of(&chip).expect("answered");
+        assert_eq!(q.question, "Which?");
+        let chosen: Vec<_> = q.options.iter().filter(|o| q.chose(o)).collect();
+        assert_eq!(chosen, ["Red", "Green"]);
+        // Asked and never answered is a failed call, and shows as one.
+        let failed = ToolChip { ok: false, ..done("ask-user", "{}", "no answer — timed out") };
+        assert!(Answered::of(&failed).is_none());
+    }
+
+    #[test]
+    fn like_calls_in_a_row_count_together() {
+        let chips = [
+            done("read-file", "{}", ""),
+            done("read-file", "{}", ""),
+            done("grep", "{}", ""),
+            done("glob", "{}", ""),
+            ToolChip::named("glob"),
+        ];
+        assert_eq!(alike(&chips, &[0, 1, 2, 3, 4]), 2);
+        assert_eq!(alike(&chips, &[2, 3, 4]), 2, "both searches; the running one stands alone");
+        assert_eq!(alike(&chips, &[4]), 0);
     }
 
     #[test]

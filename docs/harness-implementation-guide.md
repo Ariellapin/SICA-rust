@@ -837,7 +837,7 @@ nothing changes there.
 to the skill's own `timeout()` so a call can never outlive the wrapper that
 would kill it; the default stays 30 s.
 
-### 6.4 `dsh-repeat-tool-reminder` — the loop guard — **done** (Wave 1 → Wave 3: `agents::guard` + the `RepeatReminder` policy; `ChatHub::repeat` holds one policy instance per session and `ChatHub::observe` is the manual path for calls that skip the pipeline; one notice wording for every skill)
+### 6.4 `dsh-repeat-tool-reminder` — the loop guard — **done** (Wave 1 → Wave 3: `agents::guard` + the `RepeatReminder` policy; `ChatHub::repeat` holds one policy instance per session and `ChatHub::observe` is the manual path for calls that skip the pipeline; since 2026-12-17 the notices at 5 and 8 use dsh's firmer "Do not call this tool with these exact arguments again" wording, and a successful call to a `guard::RESTART_AFTER` skill (`ask-user`) clears the chain without counting — dsh's `restartCountAfter`; the harness controls never reach the tracker, which is dsh's `exclude`. See [dsh-0.3-port-plan.md](dsh-0.3-port-plan.md) item 1.5)
 
 **Mechanism.** Per-agent chain `{key, count}` where `key =
 JSON.stringify([toolName, canonicalArgs])` with **deep key-sorted** args.
@@ -1648,9 +1648,9 @@ agent; complete/blocked also accept the current automatic round;
 skills can start one) with `backend::jobs_bridge` as the notifier. Output is a
 256 KiB window; since Wave 10 the bytes that scroll out of it are appended to
 `spill/<session>/job-<id>.txt` and `job-output` names the file, so nothing a
-job printed is lost. An idle session is **deliberately not woken** by a
-completion: the notice waits in the inbox for the next turn (a build finishing
-is not, by itself, a reason to spend a turn). `JobDump.started_at` (v29) feeds
+job printed is lost. An idle session is woken only for work the model itself
+left running (since 2026-12-18, see below); the notice of a job the person
+stopped waits in the inbox for the next turn. `JobDump.started_at` (v29) feeds
 the popover's duration column.
 
 **Mechanism.** `ctx.jobs.start()` gives work a stable `<kind>-N` id visible
@@ -1672,6 +1672,15 @@ Per-owner concurrency limit 10; jobs die with the process.
   + `ContextInjected { source: JobNotice }` queued in the inbox (§2.1) so the
   model learns of it at the next step, or a follow-up turn if idle.
 - `Event::JobsChanged` (bump) for a jobs list in the FE session header.
+
+**Since 2026-12-17** (dsh 0.3 port plan items 1.3/1.4, see
+[agent-loop.md](agent-loop.md#background-jobs-wave-4)): a foreground shell
+call that outlives its timeout becomes a job instead of being killed
+(dsh's `promoteOnTimeout`), a completion notice carries up to 2 KiB of
+output inline, `job-output` can `wait=true`, a job the model killed is not
+announced and one the person stopped reads `stopped by the user`. An idle
+session is woken when work its model left running ends (plan decision D1,
+[note](notes/2026-12-18-waking-an-idle-session.md)).
 
 ### 12.5 `dsh-workflow`, `dsh-workflow-worker-thread`, `dsh-tool-workflow` — **done** (Wave 8)
 

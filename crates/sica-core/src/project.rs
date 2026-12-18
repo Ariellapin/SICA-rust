@@ -19,7 +19,7 @@
 //! - [`TurnOutline`] — one row per turn, the "jump to turn" list.
 //! - [`LastTokenUsage`] — the newest `TokenUsage`, for the context meter.
 
-use crate::event::{EventKind, RunState, SessionEvent};
+use crate::event::{EventKind, RunState, SessionEvent, SurfaceOp};
 
 /// A pure fold over the log.
 ///
@@ -125,6 +125,8 @@ pub struct TurnRow {
     /// is still running.
     pub ts_end: i64,
     pub tool_calls: u32,
+    /// Cost and timing, from the turn's `TokenUsage` and tool rows.
+    pub perf: protocol::TurnPerf,
 }
 
 /// What [`TurnOutline`] accumulates.
@@ -132,6 +134,9 @@ pub struct TurnRow {
 pub struct OutlineState {
     pub turns: Vec<TurnRow>,
     pub through_seq: u64,
+    /// `ToolCall` seq -> its `ts`, until the result arrives: tool time is
+    /// the distance between the two.
+    pub open_calls: std::collections::HashMap<u64, i64>,
 }
 
 /// One row per turn, for the sidebar's jump list (guide §3.3).
@@ -169,7 +174,9 @@ impl Projection for TurnOutline {
                     ts_start: ev.ts,
                     ts_end: ev.ts,
                     tool_calls: 0,
+                    perf: protocol::TurnPerf::default(),
                 });
+                state.open_calls.clear();
             }
             EventKind::TurnEnd { turn_id, finish_reason, hops } => {
                 // Address by id rather than by position: a log can hold a
@@ -192,6 +199,38 @@ impl Projection for TurnOutline {
                 if let Some(row) = state.turns.last_mut() {
                     row.tool_calls += 1;
                     row.ts_end = row.ts_end.max(ev.ts);
+                    state.open_calls.insert(ev.seq, ev.ts);
+                }
+            }
+            EventKind::ToolResult { call_seq, .. } => {
+                if let Some(row) = state.turns.last_mut() {
+                    row.ts_end = row.ts_end.max(ev.ts);
+                    if let Some(at) = state.open_calls.remove(call_seq) {
+                        row.perf.tool_ms += (ev.ts - at).max(0) as u64;
+                    }
+                }
+            }
+            EventKind::TokenUsage {
+                used, prompt_tokens, completion_tokens, cached_tokens, ttft_ms, model_ms, ..
+            } => {
+                if let Some(row) = state.turns.last_mut() {
+                    row.ts_end = row.ts_end.max(ev.ts);
+                    let p = &mut row.perf;
+                    let prompt = prompt_tokens.unwrap_or(*used);
+                    p.context = prompt;
+                    p.prompt += prompt;
+                    p.output += completion_tokens.unwrap_or(0);
+                    if let Some(c) = cached_tokens {
+                        p.cached += c;
+                        p.cache_reported = true;
+                    }
+                    if p.ttft_ms == 0 {
+                        p.ttft_ms = ttft_ms.unwrap_or(0);
+                    }
+                    if let Some(m) = model_ms {
+                        p.model_ms += m;
+                        p.gen_ms += m.saturating_sub(ttft_ms.unwrap_or(0));
+                    }
                 }
             }
             _ => {
@@ -199,6 +238,51 @@ impl Projection for TurnOutline {
                     row.ts_end = row.ts_end.max(ev.ts);
                 }
             }
+        }
+    }
+}
+
+/// What [`TodoProgress`] accumulates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TodoState {
+    /// The newest list `todo-write` recorded; empty once it was cleared.
+    pub items: Vec<protocol::TodoItem>,
+    /// Assistant messages since the list last changed or was last put in
+    /// front of the model. Folded from the log, so it survives a reopen
+    /// and a compaction.
+    pub since: u32,
+    pub through_seq: u64,
+}
+
+impl TodoState {
+    /// Whether some item is still open — the only list worth a reminder.
+    pub fn open(&self) -> bool {
+        self.items.iter().any(|t| t.status != protocol::TodoStatus::Completed)
+    }
+}
+
+/// The todo list and how long it has gone unchanged (dsh port plan 2.4).
+pub struct TodoProgress;
+
+impl Projection for TodoProgress {
+    type State = TodoState;
+
+    fn init() -> TodoState {
+        TodoState::default()
+    }
+
+    fn apply(state: &mut TodoState, ev: &SessionEvent) {
+        state.through_seq = state.through_seq.max(ev.seq);
+        match &ev.kind {
+            EventKind::TodoWrite { items } => {
+                state.items = items.clone();
+                state.since = 0;
+            }
+            EventKind::ContextInjected { source: crate::event::ContextSource::TodoReminder, .. } => {
+                state.since = 0;
+            }
+            EventKind::AssistantMessage { surface: SurfaceOp::Append, .. } => state.since += 1,
+            _ => {}
         }
     }
 }
@@ -230,7 +314,7 @@ impl Projection for LastTokenUsage {
     fn apply(state: &mut UsageState, ev: &SessionEvent) {
         state.through_seq = state.through_seq.max(ev.seq);
         if let EventKind::TokenUsage {
-            used, limit, budget, prompt_tokens, completion_tokens,
+            used, limit, budget, prompt_tokens, completion_tokens, ..
         } = &ev.kind
         {
             state.used = *used;
@@ -390,6 +474,64 @@ impl ScheduleRecord {
     }
 }
 
+/// Where a shared task stands (dsh port plan 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Deleted,
+}
+
+impl TaskStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "pending",
+            TaskStatus::InProgress => "in_progress",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Deleted => "deleted",
+        }
+    }
+}
+
+/// One task on the board a session shares with its agents.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TeamTask {
+    pub id:           u32,
+    /// Grows with every change; a change names the one it was based on.
+    pub revision:     u32,
+    pub subject:      String,
+    pub description:  String,
+    pub status:       TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner:        Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by:   Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scopes: Vec<String>,
+    /// Unix milliseconds of the claim it is being worked under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at:   Option<i64>,
+    /// Completed by an agent that ran no tool successfully since claiming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified:   bool,
+}
+
+/// The board as it stands, by id, and the id the next task takes. Deleted
+/// tasks are left out, but their ids are never given again.
+pub fn team_tasks(events: &[SessionEvent]) -> (Vec<TeamTask>, u32) {
+    let mut by_id = std::collections::BTreeMap::new();
+    for ev in events {
+        if let EventKind::TeamTask { task, .. } = &ev.kind {
+            by_id.insert(task.id, task);
+        }
+    }
+    let next = by_id.keys().next_back().map_or(1, |id| id + 1);
+    let live = by_id.into_values().filter(|t| t.status != TaskStatus::Deleted).cloned().collect();
+    (live, next)
+}
+
 /// Rebuild the active reminders in `events`.
 ///
 /// The fold is strict about what it accepts, the way dsh's decoder is: a
@@ -499,7 +641,7 @@ pub fn latest_session_memory(events: &[SessionEvent]) -> Option<SessionMemory> {
 pub fn feedback(events: &[SessionEvent]) -> std::collections::HashMap<u64, (i8, Option<String>)> {
     let mut out = std::collections::HashMap::new();
     for ev in events {
-        if let EventKind::MessageFeedback { seq_ref, rating, note } = &ev.kind {
+        if let EventKind::MessageFeedback { seq_ref, rating, note, .. } = &ev.kind {
             if *rating == 0 {
                 out.remove(seq_ref);
             } else {
@@ -579,10 +721,10 @@ mod schedule_tests {
     #[test]
     fn feedback_latest_wins_and_zero_clears() {
         let events = vec![
-            ev(1, EventKind::MessageFeedback { seq_ref: 4, rating: 1, note: None }),
-            ev(2, EventKind::MessageFeedback { seq_ref: 4, rating: -1, note: Some("wrong".into()) }),
-            ev(3, EventKind::MessageFeedback { seq_ref: 9, rating: 1, note: None }),
-            ev(4, EventKind::MessageFeedback { seq_ref: 9, rating: 0, note: None }),
+            ev(1, EventKind::MessageFeedback { seq_ref: 4, rating: 1, category: None, note: None }),
+            ev(2, EventKind::MessageFeedback { seq_ref: 4, rating: -1, category: None, note: Some("wrong".into()) }),
+            ev(3, EventKind::MessageFeedback { seq_ref: 9, rating: 1, category: None, note: None }),
+            ev(4, EventKind::MessageFeedback { seq_ref: 9, rating: 0, category: None, note: None }),
         ];
         let f = feedback(&events);
         assert_eq!(f.get(&4).map(|(r, _)| *r), Some(-1));
@@ -718,6 +860,7 @@ mod tests {
             ev(8, 1_600, EventKind::TokenUsage {
                 used: 4_000, limit: 32_000, budget: 25_600,
                 prompt_tokens: Some(3_800), completion_tokens: Some(200),
+                cached_tokens: Some(3_000), ttft_ms: Some(250), model_ms: Some(1_250),
             }),
             ev(9, 1_700, EventKind::TurnEnd {
                 turn_id: 1, finish_reason: "stop".into(), hops: 2,
@@ -771,6 +914,35 @@ mod tests {
         assert_eq!(row.ts_end, 1_700);
     }
 
+    /// Plan 6.7: the statistics row, from the turn's usage and tool rows.
+    #[test]
+    fn the_outline_carries_the_turns_cost_and_timing() {
+        let mut events = log();
+        // A second hop with no cache reading still counts its prompt.
+        events.insert(8, ev(85, 1_650, EventKind::TokenUsage {
+            used: 4_300, limit: 32_000, budget: 25_600,
+            prompt_tokens: Some(4_200), completion_tokens: Some(100),
+            cached_tokens: None, ttft_ms: Some(900), model_ms: Some(1_400),
+        }));
+        let p = TurnOutline::fold(&events).turns[0].perf;
+        assert_eq!(p.context, 4_200, "the last hop's prompt");
+        assert_eq!((p.prompt, p.output, p.cached), (8_000, 300, 3_000));
+        assert_eq!(p.cache_hit_pct(), Some(37));
+        assert_eq!(p.ttft_ms, 250, "the first hop's");
+        assert_eq!((p.model_ms, p.gen_ms), (2_650, 1_500));
+        assert_eq!(p.output_speed(), Some(200.0));
+        assert_eq!(p.tool_ms, 100, "call at 1200, result at 1300");
+
+        // No cache reading anywhere is no rate, not 0%.
+        let mut bare = log();
+        bare[7] = ev(8, 1_600, EventKind::TokenUsage {
+            used: 4_000, limit: 32_000, budget: 25_600,
+            prompt_tokens: Some(3_800), completion_tokens: Some(200),
+            cached_tokens: None, ttft_ms: None, model_ms: None,
+        });
+        assert_eq!(TurnOutline::fold(&bare).turns[0].perf.cache_hit_pct(), None);
+    }
+
     #[test]
     fn a_running_turn_has_no_finish_reason_and_ends_at_its_newest_event() {
         let mut events = log();
@@ -803,6 +975,7 @@ mod tests {
         events.push(ev(10, 1_900, EventKind::TokenUsage {
             used: 5_000, limit: 32_000, budget: 25_600,
             prompt_tokens: None, completion_tokens: None,
+            cached_tokens: None, ttft_ms: None, model_ms: None,
         }));
         let u = LastTokenUsage::fold(&events);
         assert!(u.seen);

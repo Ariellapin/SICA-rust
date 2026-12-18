@@ -46,6 +46,11 @@ change to the turn loop, compaction, the spill policy or the tool pipeline.
 turns on the §14.3 invariant companions, and treats a backend ERROR line as
 a failure.
 
+[crates/frontend/src/bin/live.rs](crates/frontend/src/bin/live.rs) asks the
+questions those two cannot, against a real model server:
+`.\run.ps1 run -p frontend --bin live -- schedule http://127.0.0.1:8001`.
+It is not a gate. Run it with nothing else using the server.
+
 ## Workspace layout
 
 Seven crates, dependency direction strictly downward. Details in
@@ -64,7 +69,7 @@ Seven crates, dependency direction strictly downward. Details in
 ## Reference docs
 
 - **[docs/architecture.md](docs/architecture.md)** — the crate graph, the wire
-  protocol (framing, `PROTOCOL_VERSION` history v17–v32), every on-disk surface,
+  protocol (framing, `PROTOCOL_VERSION` history v17–v35), every on-disk surface,
   how to add a new request, and the conventions to respect when editing.
 - **[docs/agent-loop.md](docs/agent-loop.md)** — one turn end to end: history
   derivation, prune/compact/trim, retry classification, the two tool-calling
@@ -98,6 +103,12 @@ Seven crates, dependency direction strictly downward. Details in
 - Nothing is ever removed from a session event log; compaction and rewind shadow spans in the derived view.
 - `Event::LogLine` is the channel for anything the operator should see in the GUI — a `warn!` alone is invisible.
 - The FE design system is `sica_core::theme` + `ui::kit`; no module below `kit` names a literal colour.
+- Harness limits are in `agents::limits` (`sica-settings/harness.toml`,
+  Settings › Skills › Harness), read once at backend start. Use
+  `limits::get()`, not the constant that holds a default; a tool description
+  that quotes a limit goes through `limits::quoted`.
+- Commands the app starts do not see environment variables that look like
+  secrets (`agents::env_guard`, `sica-settings/shell.toml` to allow one).
 - Optional integrations are opt-in files, absent by default and never fatal when
   malformed: `.sica/hooks.json` in the working directory (user hooks, §13.1),
   `sica-settings/mcp/*.toml` (one MCP server each, §13.2), `sica-settings/web.toml`
@@ -111,9 +122,7 @@ Seven crates, dependency direction strictly downward. Details in
   `memories/long-term.json` (`.gitignore`d), injected at turn start. The
   `remember` / `recall` / `forget` tools are seeded **on** (`skills/memory.md`)
   and cost ~170 tokens per request; renaming the doc to `.md.off` removes them.
-  A change to the prompt's size shifts every replay recording's `token_usage`
-  counts, so re-bless (`--bless`) in the same commit and check that only those
-  counts moved. See
+  See
   [docs/notes/2026-09-27-session-and-long-term-memory.md](docs/notes/2026-09-27-session-and-long-term-memory.md).
 - Report a new failure path through `backend::incident` (not only a `LogLine`),
   so it becomes an idealist ticket the end-of-session investigator can read.
@@ -126,13 +135,24 @@ Seven crates, dependency direction strictly downward. Details in
   `Command::new("cmd").args(["/C", line])`: Rust quotes the line for the MSVC
   rules, turning inner `"` into `\"`, which cmd.exe does not read. See
   [docs/notes/2026-11-03-shell-quoting-and-ticket-fixes.md](docs/notes/2026-11-03-shell-quoting-and-ticket-fixes.md).
-- Three skills are off until a doc turns them on: `skills/agent-team.md` registers
-  `agent-team` (§12.7), `skills/workflow.md` registers `workflow` (§12.5), and
+- A change to the prompt's size moves no replay recording: `replay` subtracts
+  each log's own system prompt before comparing. A recording that differs has
+  a changed history, so read the diff before `--bless`.
+- Scheduled tasks (`agents::tasks`) belong to no session and live in
+  `sica-settings/scheduled-tasks.json`. They are not the reminders of
+  `agents::schedule`, which are rows in one session's log. Tasks are delivered
+  with the tools on or off.
+- Six skills are off until a doc turns them on: `skills/agent-team.md` registers
+  `agent-team` (§12.7), `skills/workflow.md` registers `workflow` (§12.5),
   `skills/schedule.md` registers the three reminder tools (§12.8; seeded as
-  `schedule.md.off`). The first two spend many LLM conversations per call,
-  `workflow` also adds ~575 tokens of scripting reference to every system
-  prompt while it is on, and the reminder tools add ~250 tokens of catalogue.
-  Settings › Integrations has the switches.
+  `schedule.md.off`), `skills/scheduled-tasks.md` the three scheduled-task
+  tools, `skills/team-tasks.md` the shared task board (`agents::board`), and `skills/apply-patch.md` registers `apply-patch`
+  (`agents::patch`; seeded as `apply-patch.md.off`). The first two spend many
+  LLM conversations per call, `workflow` also adds ~575 tokens of scripting
+  reference to every system prompt while it is on, and the reminder tools add
+  ~250 tokens of catalogue. `apply-patch` stays off until
+  `model-eval 'apply-patch'` (`evals/apply-patch.toml`) shows the model writes
+  the format reliably. Settings › Integrations has the switches.
 - The text protocol's call format is per provider (v34): `tool_dialect` in the
   provider TOML (`line` | `json` | `hermes` | `xml`), and the model can change
   it with the unlisted `set-dialect` tool. Child runs (`subagent`, `ralph`,

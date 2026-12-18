@@ -83,11 +83,17 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
             }
             for i in hidden..app.chat.turns.len() {
+                if app.chat.inherited_divider == Some(i) {
+                    inherited_divider(ui, &t);
+                }
                 if let Some(notice) = app.chat.turns[i].notice.clone() {
                     draw_marker(app, ui, i, &notice);
                     continue;
                 }
                 draw_turn(app, ui, i, &mut assistant_rects, selected, &t);
+            }
+            if app.chat.inherited_divider == Some(app.chat.turns.len()) {
+                inherited_divider(ui, &t);
             }
             ui.add_space(24.0);
         });
@@ -114,14 +120,15 @@ fn draw_turn(
     selected: Option<usize>,
     t: &Theme,
 ) {
-    let (user, assistant, reasoning, finished, collapsed, finish_reason, queued, error_text) = {
+    let mode = app.work_details;
+    let (user, assistant, reasoning, finished, reasoning_open, finish_reason, queued, error_text) = {
         let turn = &app.chat.turns[i];
         (
             turn.user.clone(),
             turn.assistant.clone(),
             turn.reasoning.clone(),
             turn.finished,
-            turn.reasoning_collapsed,
+            turn.reasoning_open.unwrap_or(!turn.reasoning_collapsed || mode.bodies_open()),
             turn.finish_reason.clone(),
             turn.queued,
             turn.error.clone(),
@@ -141,17 +148,14 @@ fn draw_turn(
         kit::footnote(ui, "queued — runs when the current turn ends");
     }
 
-    // Process rows. In Compact display a *closed* turn folds them all behind
-    // one button; Normal shows every row.
-    let process_count = app.chat.turns[i].tool_chips.len()
-        + usize::from(!reasoning.is_empty());
-    let fold_id = ui.id().with(("fold", i));
-    let folded: bool = if app.transcript_compact && finished && process_count > 0 {
-        ui.ctx().data(|d| d.get_temp(fold_id).unwrap_or(true))
-    } else {
-        false
-    };
-    if app.transcript_compact && finished && process_count > 0 {
+    // Process rows, behind a header or not as the work-details mode says
+    // (port plan 6.4). A failed turn starts open.
+    let has_work = !app.chat.turns[i].tool_chips.is_empty() || !reasoning.is_empty();
+    let failed = finish_reason.as_deref().is_some_and(|r| r.starts_with("error"));
+    let mut folded = false;
+    if has_work && mode.has_header(finished) {
+        let fold_id = egui::Id::new(("work-fold", app.chat.session_id, i));
+        folded = ui.ctx().data(|d| d.get_temp(fold_id)).unwrap_or(!failed);
         if process_fold(ui, app, i, folded) {
             ui.ctx().data_mut(|d| d.insert_temp(fold_id, !folded));
         }
@@ -169,18 +173,23 @@ fn draw_turn(
                 Leading::Icon(Icon::Think),
                 "Think",
                 &kit::one_line(&summary, 200),
-                !collapsed,
+                reasoning_open,
                 !finished,
                 None,
             );
             if out.clicked {
-                app.chat.turns[i].reasoning_collapsed = !collapsed;
+                app.chat.turns[i].reasoning_open = Some(!reasoning_open);
             }
-            if !collapsed {
+            if reasoning_open {
                 reasoning_body(ui, &reasoning, t);
             }
         }
         super::tool_row::draw(app, ui, i);
+    }
+    // What the person answered is part of the conversation, not of the work,
+    // so it stays when the work folds (port plan 6.9).
+    for chip in &app.chat.turns[i].tool_chips {
+        super::tool_row::answered(ui, chip);
     }
 
     retry_chain(app, ui, i, finished, t);
@@ -253,6 +262,7 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
     let text_w = (max_w - 2.0 * BUBBLE_PAD_X).max(80.0);
     let mut bubble = Rect::NOTHING;
     let mut open_editor = false;
+    let mut fork_before: Option<u64> = None;
     ui.allocate_ui_with_layout(
         Vec2::new(avail, 0.0),
         Layout::right_to_left(Align::Min),
@@ -264,7 +274,7 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
                 .show(ui, |ui| {
                     ui.set_max_width(text_w);
                     let mut job = super::user_text::job(
-                        text,
+                        &super::user_text::mask_secrets(text),
                         kit::col(t.alias.label[0]),
                         kit::col(t.alias.business),
                         kit::font(t.content_px as f32, Weight::Regular),
@@ -303,15 +313,35 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
                 open_editor = kit::icon_button(ui, Icon::Edit, 28.0)
                     .on_hover_text("Edit this prompt and run again")
                     .clicked();
+                // Fork just before this message (port plan 3.1): the new
+                // session has everything above it, and this prompt is
+                // back in the composer to send or change.
+                if kit::icon_button(ui, Icon::Branch, 28.0)
+                    .on_hover_text("Fork from here: a new session with the history above this message")
+                    .clicked()
+                {
+                    fork_before = app.chat.turns[i].user_seq;
+                }
             }
         },
     );
     if bubble.is_positive() {
         let hit = Rect::from_min_max(
-            Pos2::new(bubble.min.x - 40.0, bubble.min.y),
+            Pos2::new(bubble.min.x - 72.0, bubble.min.y),
             bubble.max,
         );
         ui.ctx().data_mut(|d| d.insert_temp(hover_id, hit));
+    }
+    if let Some(before_seq) = fork_before {
+        let session_id = app.chat.session_id;
+        app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
+            session_id,
+            before_seq: Some(before_seq),
+        }));
+        app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
+        if app.chat.draft.trim().is_empty() {
+            app.chat.draft = text.to_owned();
+        }
     }
     if open_editor {
         app.chat.editing_turn = Some(i);
@@ -320,6 +350,26 @@ fn draw_user(app: &mut App, ui: &mut egui::Ui, i: usize, text: &str, t: &Theme) 
         let focus_id = ui.id().with(("edit_prompt", i)).with("focused");
         ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
     }
+    ui.add_space(8.0);
+}
+
+/// "Inherited history above": where a fork's own history starts (port plan
+/// 3.1, dsh's divider).
+fn inherited_divider(ui: &mut egui::Ui, t: &Theme) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        let label = kit::txt("Inherited history above", 12.0, Weight::Regular, kit::col(t.alias.label[2]));
+        let galley = ui.fonts(|f| {
+            f.layout_no_wrap("Inherited history above".into(), kit::font(12.0, Weight::Regular), egui::Color32::WHITE)
+        });
+        let side = ((w - galley.size().x - 24.0) / 2.0).max(8.0);
+        let (l, _) = ui.allocate_exact_size(Vec2::new(side, 12.0), egui::Sense::hover());
+        ui.painter().hline(l.x_range(), l.center().y, kit::Level::L2.stroke(t));
+        kit::label(ui, label);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(side, 12.0), egui::Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, kit::Level::L2.stroke(t));
+    });
     ui.add_space(8.0);
 }
 
@@ -402,6 +452,7 @@ fn draw_user_editor(app: &mut App, ui: &mut egui::Ui, i: usize, t: &Theme) {
 fn draw_user_images(app: &mut App, ui: &mut egui::Ui, turn_idx: usize) {
     let lone = app.chat.turns[turn_idx].images.len() == 1;
     let mut open_lightbox: Option<(usize, usize)> = None;
+    let mut open_menu = None;
     let ctx = ui.ctx().clone();
     let avail = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -424,6 +475,10 @@ fn draw_user_images(app: &mut App, ui: &mut egui::Ui, turn_idx: usize) {
                     let resp = ui
                         .add(egui::Image::new((handle.id(), size)).sense(Sense::click()))
                         .on_hover_cursor(egui::CursorIcon::ZoomIn);
+                    if resp.secondary_clicked() && !att.sha.is_empty() {
+                        open_menu = super::composer::attachment_file(&att.mime, &att.sha)
+                            .map(|path| (path, super::pointer_anchor(&resp)));
+                    }
                     if resp.clicked() {
                         // The thumbnail is a way in, not the picture. dsh
                         // opens the original; this opens it in place.
@@ -435,6 +490,9 @@ fn draw_user_images(app: &mut App, ui: &mut egui::Ui, turn_idx: usize) {
     );
     if let Some(which) = open_lightbox {
         app.lightbox = Some(which);
+    }
+    if let Some((path, anchor)) = open_menu {
+        app.file_menu = Some(super::FileMenu { path, anchor, mention: false });
     }
     ui.add_space(6.0);
 }
@@ -718,13 +776,14 @@ fn retry_chain(app: &mut App, ui: &mut egui::Ui, i: usize, finished: bool, t: &T
         } else {
             ("Retried model request", r.delay_ms as f32 / 1000.0)
         };
-        let summary = format!("({}/{}) · {:.1}s", r.attempt, r.max, secs.max(0.0));
+        let title = format!("{title} ({}/{})", r.attempt, r.max);
+        let summary = format!("{:.1}s", secs.max(0.0));
         let id = ui.id().with(("retry", i, n));
         let open: bool = ui.ctx().data(|d| d.get_temp(id).unwrap_or(false));
         let out = kit::disclosure_row(
             ui,
             Leading::Icon(Icon::Refresh),
-            title,
+            &title,
             &summary,
             open,
             pending,
@@ -792,7 +851,11 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
         seat.min,
         Vec2::new(seat.width(), tail_h),
     ));
-    if !(newest || hovered) {
+    let asking = app.chat.turns[i].assistant_seq.is_some_and(|seq| {
+        let id = reason_id(app.chat.session_id, seq);
+        ui.ctx().data(|d| d.get_temp::<Option<String>>(id)).flatten().is_some()
+    });
+    if !(newest || hovered || asking) {
         // The seat is held at its full height, chips included, so revealing
         // a tail does not shove the rest of the transcript downwards.
         ui.add_space(tail_h);
@@ -801,6 +864,7 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
     if !produced.is_empty() {
         produced_row(app, ui, &produced, t);
     }
+    let seq = app.chat.turns[i].assistant_seq;
     let row = ui.horizontal(|ui| {
         if kit::icon_button(ui, Icon::Copy, 28.0)
             .on_hover_text("Copy response")
@@ -808,10 +872,16 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
         {
             ui.output_mut(|o| o.copied_text = assistant.to_owned());
         }
+        if kit::icon_button(ui, Icon::Quote, 28.0)
+            .on_hover_text("Quote this reply in your next message")
+            .clicked()
+        {
+            quote_into(&mut app.chat.draft, assistant);
+        }
         // Thumbs (harness §3.7): a rating is log-only bookkeeping — a label
         // for `model-eval`, never something the model sees — so the lit
         // thumb is the whole feedback, and clicking it again clears it.
-        if let Some(seq) = app.chat.turns[i].assistant_seq {
+        if let Some(seq) = seq {
             let current = app.chat.turns[i].feedback;
             let mut pick: Option<i8> = None;
             for (icon, value, tip) in [
@@ -834,8 +904,12 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
                     session_id,
                     seq,
                     rating,
+                    category: None,
                     note: None,
                 }));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(reason_id(session_id, seq), (rating < 0).then(String::new));
+                });
             }
         }
         // Branching forks the session at its last completed turn, which is
@@ -851,6 +925,7 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
             let session_id = app.chat.session_id;
             app.send(UiCommand::SendRequest(protocol::Request::ForkSession {
                 session_id,
+                before_seq: None,
             }));
             app.send(UiCommand::SendRequest(protocol::Request::ListSessions));
         }
@@ -901,6 +976,69 @@ fn turn_tail(app: &mut App, ui: &mut egui::Ui, i: usize, assistant: &str, t: &Th
         }
     });
     let _ = row;
+    if let Some(seq) = seq {
+        poor_reason(app, ui, seq, t);
+    }
+}
+
+/// Put `reply` at the end of `draft` as a Markdown quote, with a blank line
+/// under it to write on.
+fn quote_into(draft: &mut String, reply: &str) {
+    if !draft.trim().is_empty() {
+        draft.push_str("\n\n");
+    }
+    for line in reply.trim().lines() {
+        draft.push_str(if line.is_empty() { ">" } else { "> " });
+        draft.push_str(line);
+        draft.push('\n');
+    }
+    draft.push('\n');
+}
+
+fn reason_id(session_id: u64, seq: u64) -> egui::Id {
+    egui::Id::new(("poor-reason", session_id, seq))
+}
+
+/// What was wrong with a reply just rated poor (port plan 7.4): one click on
+/// a category, with a note if the person wants to add one. Shown only after
+/// the click on the thumb, and gone once answered.
+fn poor_reason(app: &mut App, ui: &mut egui::Ui, seq: u64, t: &Theme) {
+    let session_id = app.chat.session_id;
+    let id = reason_id(session_id, seq);
+    let Some(mut note) = ui.ctx().data(|d| d.get_temp::<Option<String>>(id)).flatten() else {
+        return;
+    };
+    let mut picked = None;
+    let mut dismissed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        kit::label(
+            ui,
+            kit::txt("What was wrong?", 12.0, Weight::Regular, kit::col(t.alias.label[2])),
+        );
+        for (category, label) in protocol::FEEDBACK_CATEGORIES {
+            if kit::pill(ui, label, false).clicked() {
+                picked = Some(category);
+            }
+        }
+        dismissed = kit::icon_button(ui, Icon::Close, 20.0).on_hover_text("Dismiss").clicked();
+    });
+    let field = egui::TextEdit::singleline(&mut note)
+        .hint_text("Add a note first (optional)")
+        .desired_width(ui.available_width().min(420.0));
+    ui.add(field);
+    if let Some(category) = picked {
+        app.send(UiCommand::SendRequest(protocol::Request::RateMessage {
+            session_id,
+            seq,
+            rating: -1,
+            category: Some(category.into()),
+            note: Some(note.clone()),
+        }));
+        app.show_toast(Icon::Check, "Filed in Settings › Issues", 2500);
+    }
+    let open = (picked.is_none() && !dismissed).then_some(note);
+    ui.ctx().data_mut(|d| d.insert_temp(id, open));
 }
 
 /// Height of the tail's icon row — also the space an unrevealed tail holds
@@ -951,9 +1089,13 @@ fn produced_row(app: &mut App, ui: &mut egui::Ui, files: &[String], t: &Theme) {
             ui,
             kit::txt("Produced", 12.0, Weight::Regular, kit::col(t.alias.label[3])),
         );
+        // The session's own folder, which need not be the app's default one.
+        let cwd = app.session_workspace().1;
         for path in files.iter().take(MAX_CHIPS) {
-            if file_chip(ui, path, t).on_hover_text(path).clicked() {
-                let full = sica_core::paths::working_dir().join(path);
+            let resp = file_chip(ui, path, t).on_hover_text(path);
+            let full = cwd.join(path);
+            super::file_menu::on_secondary(app, &resp, full.clone(), true);
+            if resp.clicked() {
                 if let Err(e) = crate::ui::settings::reveal_path(&full) {
                     app.push_log(LogKind::Warn, format!("could not open {path}: {e}"));
                 }
@@ -1005,22 +1147,18 @@ fn file_chip(ui: &mut egui::Ui, path: &str, t: &Theme) -> egui::Response {
     resp
 }
 
-/// Compact display: one full-width 33 px button with a bottom rule
-/// summarising everything folded behind it.
+/// The header over a turn's work: one full-width 33 px button with a bottom
+/// rule. While the work runs it names the latest step; once it is done, how
+/// long it took and what the calls did.
 fn process_fold(ui: &mut egui::Ui, app: &App, i: usize, folded: bool) -> bool {
     let t = app.theme;
     let turn = &app.chat.turns[i];
-    let tools = turn.tool_chips.len();
-    let text = if tools == 0 {
-        "Thought for a while".to_string()
-    } else if turn.reasoning.is_empty() {
-        format!("{tools} tool call{}", if tools == 1 { "" } else { "s" })
-    } else {
-        format!(
-            "{tools} tool call{} · reasoning",
-            if tools == 1 { "" } else { "s" }
-        )
-    };
+    let text = kit::elide(
+        ui,
+        &fold_title(turn, app.chat.interrupt_requested),
+        &kit::font(t.content_secondary_px(), Weight::Medium),
+        ui.available_width() - 30.0,
+    );
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 33.0), Sense::click());
     let painter = ui.painter();
@@ -1048,7 +1186,36 @@ fn process_fold(ui: &mut egui::Ui, app: &App, i: usize, folded: bool) -> bool {
         rect.max.y,
         Stroke::new(sica_core::theme::tokens::HAIRLINE, kit::Level::L2.color(&t)),
     );
+    if !turn.finished {
+        kit::sweep_glare(ui, rect);
+    }
     resp.clicked()
+}
+
+/// `Completed in 12.0s · 2 reads, 1 command`; while it runs,
+/// `Read src/main.rs · 2 reads`. The time is the request's, which the
+/// backend reports on its last step only.
+fn fold_title(turn: &crate::app::Turn, stopping: bool) -> String {
+    let counts = super::work_details::counts(&turn.tool_chips);
+    let reason = turn.finish_reason.as_deref().unwrap_or("");
+    let time = turn.usage.map(|u| u.duration_ms).filter(|ms| *ms > 0).map(fmt_duration);
+    let lead = if !turn.finished {
+        match turn.tool_chips.last() {
+            Some(chip) => super::tool_row::headline(chip, stopping),
+            None => "Thinking".into(),
+        }
+    } else {
+        match (reason, time) {
+            (r, Some(d)) if r.starts_with("error") => format!("Failed after {d}"),
+            (r, None) if r.starts_with("error") => "Failed".into(),
+            ("interrupted", Some(d)) => format!("Stopped after {d}"),
+            ("interrupted", None) => "Stopped".into(),
+            (_, Some(d)) => format!("Completed in {d}"),
+            (_, None) if counts.is_empty() => "Thought for a while".into(),
+            (_, None) => String::new(),
+        }
+    };
+    [lead, counts].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 fn reasoning_body(ui: &mut egui::Ui, text: &str, t: &Theme) {
@@ -1417,6 +1584,36 @@ mod tests {
         assert_eq!(panorama.x / panorama.y, 4.0);
         let column = history_image_size(Vec2::new(40.0, 20_000.0), true);
         assert!((column.y / column.x - 4.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_quote_goes_under_what_is_already_written() {
+        let mut draft = String::new();
+        quote_into(&mut draft, "one\n\ntwo\n");
+        assert_eq!(draft, "> one\n>\n> two\n\n");
+        let mut draft = "Why?".to_string();
+        quote_into(&mut draft, "x");
+        assert_eq!(draft, "Why?\n\n> x\n\n");
+    }
+
+    #[test]
+    fn the_work_header_says_what_ran_and_how_it_ended() {
+        use crate::app::{ToolChip, Turn, TurnUsage};
+        let mut turn = Turn::new(1, 1);
+        assert_eq!(fold_title(&turn, false), "Thinking");
+        turn.tool_chips.push(ToolChip {
+            args_preview: "read-file 'a.rs'".into(),
+            ..ToolChip::named("read-file")
+        });
+        assert_eq!(fold_title(&turn, false), "Read a.rs · 1 read");
+        turn.finished = true;
+        assert_eq!(fold_title(&turn, false), "1 read");
+        turn.usage = Some(TurnUsage {
+            prompt: 1, completion: 1, reasoning: 0, duration_ms: 12_000, ttft_ms: 0,
+        });
+        assert_eq!(fold_title(&turn, false), "Completed in 12.0s · 1 read");
+        turn.finish_reason = Some("error: 500".into());
+        assert_eq!(fold_title(&turn, false), "Failed after 12.0s · 1 read");
     }
 
     /// Several images are a set rather than a subject.

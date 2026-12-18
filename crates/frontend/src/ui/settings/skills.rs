@@ -3,15 +3,17 @@
 //! Tab **Catalogue**: what the `/` palette lists, grouped Commands / Skills /
 //! Agents, with the source path of each entry and a filter. Tab **Folders**:
 //! the three directories those entries come from, plus the skill-creator
-//! template. The harness constants (hop limit, timeouts, spill caps) are
-//! read-only here until they become settings.
+//! template. Tab **Harness**: the limits in `sica-settings/harness.toml`.
 
-use egui::{Layout, Sense, Vec2};
+use egui::{Sense, Vec2};
 
+use agents::limits::{Limits, KNOBS};
 use protocol::CatalogKind;
 use sica_core::paths::{agents_dir, commands_dir, skills_dir};
 
 use crate::app::App;
+use crate::supervisor::UiCommand;
+use crate::ui::icons::Icon;
 use crate::ui::kit::{self, Level, Weight};
 
 use super::{open_path, row, section};
@@ -167,37 +169,147 @@ fn folders(app: &mut App, ui: &mut egui::Ui) {
     let _ = app;
 }
 
+/// The harness limits (port plan 6.8). A field shows the value in force;
+/// nothing is written until Save, and an emptied field saves as a reset.
 fn harness(app: &mut App, ui: &mut egui::Ui) {
     let t = app.theme;
+    let path = Limits::path();
+    let (limits, warnings) = Limits::load_from(&path);
+    let defaults = Limits::default();
     ui.add_space(8.0);
-    kit::label(
-        ui,
-        kit::txt(
-            "These are compile-time constants today; the section lists them so \
-             the numbers behind a stalled or truncated call are visible.",
+    ui.add(
+        egui::Label::new(kit::txt(
+            "The bounds the model works inside. The defaults suit a small local model; a \
+             change applies when the backend next starts.",
             12.0,
             Weight::Regular,
             kit::col(t.alias.label[2]),
-        ),
+        ))
+        .wrap(),
     );
-    for (name, value) in [
-        ("Tool hops per turn", "12"),
-        ("Default tool timeout", "120 s"),
-        ("Shell foreground cap", "30 s · 32 KiB per stream"),
-        ("Background jobs", "10 per session · 256 KiB retained"),
-        ("Spill threshold", "48 KB → spill/<session>/"),
-        ("Tool-result pruner", "8 KiB → 4 KiB head + 1 KiB tail"),
-        ("Sub-agent depth", "4"),
-        ("Parallel tool pool", "4 (native mode)"),
-    ] {
-        row(ui, name, "", |ui| {
-            kit::label(
-                ui,
-                kit::mono(value, 12.0, kit::col(t.alias.label[1])),
-            );
-        });
+    for w in &warnings {
+        kit::label(ui, kit::txt(w, 12.0, Weight::Regular, kit::col(t.alias.warn_label)));
     }
-    ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.add_space(0.0);
+
+    let mut changes: Vec<(&'static str, Option<u32>)> = Vec::new();
+    let mut wrong = false;
+    for knob in &KNOBS {
+        let (value, default) = (knob.of(&limits), knob.of(&defaults));
+        let mut text = app
+            .harness_drafts
+            .get(knob.key)
+            .cloned()
+            .unwrap_or_else(|| value.to_string());
+        let draft = match text.trim() {
+            "" => Ok(default),
+            typed => knob.parse(typed),
+        };
+        let help = match &draft {
+            Err(range) => format!("{} Must be {range}.", knob.help),
+            Ok(_) => knob.help.to_string(),
+        };
+        let edited = row(ui, knob.title, &help, |ui| {
+            // Right to left: unit, field, then what can be undone.
+            kit::label(ui, kit::txt(knob.unit, 12.0, Weight::Regular, kit::col(t.alias.label[2])));
+            let mut edited = ui
+                .add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text(default.to_string())
+                        .text_color_opt(draft.is_err().then(|| kit::col(t.alias.error)))
+                        .desired_width(56.0),
+                )
+                .changed();
+            if draft != Ok(default) {
+                let tip = format!("Back to {default} {}", knob.unit);
+                if kit::button(ui, "Reset to default", kit::Variant::Ghost, kit::Size::Sm)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    text = default.to_string();
+                    edited = true;
+                }
+            }
+            if value != default {
+                kit::tinted_pill(
+                    ui,
+                    "Overridden",
+                    kit::col(t.alias.business_tertiary),
+                    kit::col(t.alias.business),
+                    11.0,
+                )
+                .on_hover_text(format!("The default is {default} {}", knob.unit));
+            }
+            edited
+        });
+        if edited {
+            app.harness_drafts.insert(knob.key, text);
+        }
+        match draft {
+            Ok(v) if v != value => changes.push((knob.key, (v != default).then_some(v))),
+            Ok(_) => {}
+            Err(_) => wrong = true,
+        }
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        let ready = !changes.is_empty() && !wrong;
+        if kit::button_enabled(ui, "Save", kit::Variant::Primary, kit::Size::Md, ready).clicked() {
+            let saved: Result<(), String> = changes.iter().try_for_each(|(key, v)| match v {
+                Some(v) => super::set_toml_key::<toml::Table>(&path, key, &v.to_string()),
+                None => super::remove_toml_key(&path, key),
+            });
+            match saved {
+                Ok(()) => {
+                    app.harness_drafts.clear();
+                    app.harness_stale = app.be_state.running;
+                }
+                Err(e) => app.show_toast(Icon::Warning, format!("Not saved: {e}"), 6000),
+            }
+        }
+        if !app.harness_drafts.is_empty()
+            && kit::button(ui, "Discard", kit::Variant::Ghost, kit::Size::Md).clicked()
+        {
+            app.harness_drafts.clear();
+        }
+        if app.harness_stale {
+            // A restart ends whatever is running, so it waits for a click.
+            let busy = !app.chat.running_sessions.is_empty();
+            let tip = if busy {
+                "A turn is running; restarting stops it"
+            } else {
+                "The backend still runs with the old limits"
+            };
+            if kit::button(ui, "Restart backend", kit::Variant::Outline, kit::Size::Md)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                app.send(UiCommand::StopBe);
+                app.send(UiCommand::StartBe);
+            }
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::settings::{remove_toml_key, set_toml_key};
+
+    #[test]
+    fn a_saved_limit_and_its_reset_leave_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("sica-harness-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("harness.toml");
+        remove_toml_key(&path, "tool_hops").unwrap();
+        assert!(!path.exists(), "resetting what was never set writes nothing");
+        std::fs::write(&path, "# mine\nspill_kib = 64\n").unwrap();
+        set_toml_key::<toml::Table>(&path, "tool_hops", "30").unwrap();
+        let (l, w) = Limits::load_from(&path);
+        assert_eq!((l.tool_hops, l.spill_kib, w.len()), (30, 64, 0));
+        remove_toml_key(&path, "tool_hops").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\nspill_kib = 64\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

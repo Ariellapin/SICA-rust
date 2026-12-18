@@ -22,6 +22,8 @@ pub enum TriggerOrigin {
     /// A configuration file that could not be loaded (a preset, hooks,
     /// MCP). Ticketed for the record, never investigated automatically.
     Config,
+    /// A reply the person rated poor, with what was wrong with it.
+    Feedback,
     /// Raised by the investigator's own run. Dropped at the daemon: an
     /// investigation that opened tickets could recurse forever.
     Investigator,
@@ -39,6 +41,7 @@ impl TriggerOrigin {
             TriggerOrigin::Invariant => "invariant",
             TriggerOrigin::Frontend => "frontend",
             TriggerOrigin::Config => "config",
+            TriggerOrigin::Feedback => "feedback",
             TriggerOrigin::Investigator => "investigator",
             TriggerOrigin::Other => "other",
         }

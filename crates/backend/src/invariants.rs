@@ -466,6 +466,7 @@ mod tests {
             ev(3, EventKind::TokenUsage {
                 used: 10, limit: 100, budget: 80,
                 prompt_tokens: None, completion_tokens: None,
+                cached_tokens: None, ttft_ms: None, model_ms: None,
             }),
         ];
         assert!(check_retry_appended_nothing(&events, 1).is_empty());
