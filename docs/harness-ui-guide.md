@@ -239,7 +239,7 @@ pub struct Aliases {
     pub primary_fill: Rgb, pub primary_hover: Rgb, pub info_fill: Rgb, pub info_hover: Rgb,
     pub elevated_fill: Rgb, pub floating_fill: Rgb,
     pub business: Rgb, pub business_tertiary: Rgb,
-    pub success: Rgb, pub success_tertiary: Rgb, pub warn: Rgb, pub warn_label: Rgb, pub warn_tertiary: Rgb, pub error: Rgb,
+    pub success: Rgb, pub success_tertiary: Rgb, pub warn: Rgb, pub warn_label: Rgb, pub warn_tertiary: Rgb, pub error: Rgb, pub lines_added: Rgb, pub lines_removed: Rgb,
     pub tooltip_bg: Rgb, pub toast_bg: Rgb, pub scrollbar: Rgb, pub scrollbar_hover: Rgb,
 }
 pub struct Theme { pub statics: Statics, pub alias: Aliases, pub dark: bool, pub content_px: u8 /* 12..=17 */ }
@@ -519,7 +519,10 @@ on `TurnFinished`.
 harness controls get their own titles, the `job-*` skills take the Bash icon.
 `run_shell` writes `exit=N\n--- stdout ---\n…\n--- stderr ---\n…` and the
 terminal block parses that dashed form. The diff block is an
-old-then-new listing rather than a unified hunk; expanded bodies check diff
+old-then-new listing rather than a unified hunk, except for `apply-patch`,
+which has a block per file with the patch's own lines. The `+A -R` is sky
+blue and light red (`lines_added` / `lines_removed`) instead of `label[3]`,
+and a diff opens only on a click, in Verbose too; expanded bodies check diff
 before terminal, and the two never overlap by skill name.
 
 **dsh** (`ui-tool/ToolRow.*`, `tool-call-model.ts`): a **row, not a card**,

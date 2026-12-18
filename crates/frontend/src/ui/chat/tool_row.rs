@@ -8,8 +8,8 @@
 //! grouping chrome at all, exactly like dsh: they are consecutive siblings.
 //!
 //! The expanded body picks the first renderer that fits: a **diff block** for
-//! `edit-file` / `write-file` (their arguments are literal, so the change is
-//! the arguments), a **terminal block** for shells (the
+//! `edit-file` / `write-file` / `apply-patch` (their arguments are literal,
+//! so the change is the arguments), a **terminal block** for shells (the
 //! `exit=… --- stdout --- …` framing `builtins::run_shell` writes), a **read
 //! block** for line-numbered file reads, a **search block** for glob/grep,
 //! otherwise the generic **IN/OUT card**.
@@ -90,14 +90,24 @@ fn draw_one(
         summary_of(chip, state)
     };
     let title = title_of(&chip.name);
-    let expanded =
-        chip.expanded.unwrap_or(chip.finished && app.work_details.bodies_open());
-    // Collapsed edit/write rows carry `+A -R` in mono, like dsh's
-    // `.diffStat`; a command that failed carries its exit code.
-    let exit = failed_exit(chip);
-    let stat = exit.map(|code| format!("exit {code}")).or_else(|| diff_stat(chip));
-    let ink = if exit.is_some() { t.alias.error } else { t.alias.label[3] };
-    let suffix = stat.as_ref().map(|s| (s.as_str(), kit::col(ink)));
+    // A diff is long and its count says the gist, so it opens only on a
+    // click, whatever the mode.
+    let expanded = chip
+        .expanded
+        .unwrap_or(chip.finished && app.work_details.bodies_open() && !shows_diff(chip));
+    // Edit rows carry `+A -R` in mono, like dsh's `.diffStat`; a command
+    // that failed carries its exit code.
+    let suffix: Vec<(String, egui::Color32)> = if let Some(code) = failed_exit(chip) {
+        vec![(format!("exit {code}"), kit::col(t.alias.error))]
+    } else if let Some((added, removed)) = diff_stat(chip) {
+        vec![
+            (format!("+{added}"), kit::col(t.alias.lines_added)),
+            (format!("-{removed}"), kit::col(t.alias.lines_removed)),
+        ]
+    } else {
+        Vec::new()
+    };
+    let suffix: Vec<_> = suffix.iter().map(|(s, ink)| (s.as_str(), *ink)).collect();
 
     let out = kit::disclosure_row(
         ui,
@@ -106,7 +116,7 @@ fn draw_one(
         &summary,
         expanded,
         state == ToolState::Running,
-        suffix,
+        &suffix,
     );
     let resp = out.response.on_hover_text(hover_of(chip));
     // Asked first: finding the file parses the call's whole arguments.
@@ -245,7 +255,7 @@ fn draw_alike(
         &kit::one_line(&names.join(", "), 200),
         open,
         false,
-        None,
+        &[],
     );
     if out.clicked {
         ui.ctx().data_mut(|d| d.insert_temp(id, !open));
@@ -705,19 +715,10 @@ fn summary_of(chip: &ToolChip, state: ToolState) -> String {
 /// whole patch, which names nothing at a glance. `None` for any other tool,
 /// and for a patch that does not parse.
 fn patched_files(chip: &ToolChip) -> Option<String> {
-    use agents::patch::Op;
     if chip.name != agents::patch::APPLY_PATCH_NAME {
         return None;
     }
-    let ops = agents::patch::parse(agents::patch::input_arg(&args_of(chip))?).ok()?;
-    let files: Vec<String> = ops
-        .into_iter()
-        .map(|op| match op {
-            Op::Add { path, .. } | Op::Update { path, move_to: None, .. } => path,
-            Op::Update { path, move_to: Some(to), .. } => format!("{path} → {to}"),
-            Op::Delete { path } => format!("{path} (deleted)"),
-        })
-        .collect();
+    let files: Vec<String> = edits_of(chip, &args_of(chip)).into_iter().map(|e| e.path).collect();
     (!files.is_empty()).then(|| files.join(", "))
 }
 
@@ -782,10 +783,16 @@ fn body(
     // carry only the outcome, which is then the same text.
     let out = result_of(chip);
     let args = args_of(chip);
+    let edits = if shows_diff(chip) { edits_of(chip, &args) } else { Vec::new() };
     if let Some(q) = Answered::of(chip) {
         answered_card(ui, &q);
-    } else if let Some(edit) = parse_edit(chip, &args) {
-        diff_block(ui, chip, &edit);
+    } else if !edits.is_empty() {
+        for (i, edit) in edits.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(4.0);
+            }
+            diff_block(ui, (chip.id, i), edit);
+        }
     } else if let Some(term) = parse_shell(out) {
         terminal_block(ui, chip, &term);
     } else if chip.name == "read-file" && looks_line_numbered(out) {
@@ -847,51 +854,87 @@ fn pretty_args(chip: &ToolChip, args: &serde_json::Value) -> String {
     }
 }
 
-/// A literal edit: `edit-file` replaces `old` with `new` at one site, and
-/// `write-file` writes `content` whole. Both are exact, so the change is the
-/// arguments — no diff algorithm involved.
+/// What a call changes in one file. `edit-file` replaces `old` with `new` at
+/// one site, `write-file` writes `content` whole, and a patch spells its
+/// lines out. All are exact, so the change is the arguments — no diff
+/// algorithm involved.
 struct Edit {
-    path: String,
-    old:  String,
-    new:  String,
+    path:  String,
+    /// Each line behind its mark: `-`, `+`, a space for context, or `@` for
+    /// the heading of a patch's hunk.
+    lines: Vec<(char, String)>,
 }
 
-fn parse_edit(chip: &ToolChip, args: &serde_json::Value) -> Option<Edit> {
-    let obj = args.as_object()?;
-    let get = |k: &str| obj.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+fn edits_of(chip: &ToolChip, args: &serde_json::Value) -> Vec<Edit> {
+    let get = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let marked = |mark: char, text: &str| -> Vec<(char, String)> {
+        text.lines().map(|l| (mark, l.to_string())).collect()
+    };
     match chip.name.as_str() {
-        "edit-file" => {
-            let (old, new) = (get("old"), get("new"));
+        "edit-file" | "write-file" => {
+            let (old, new) = match chip.name.as_str() {
+                "edit-file" => (get("old"), get("new")),
+                _ => ("", get("content")),
+            };
             if old.is_empty() && new.is_empty() {
-                return None;
+                return Vec::new();
             }
-            Some(Edit { path: get("path"), old, new })
+            let mut lines = marked('-', old);
+            lines.extend(marked('+', new));
+            vec![Edit { path: get("path").to_string(), lines }]
         }
-        "write-file" => {
-            let content = get("content");
-            if content.is_empty() {
-                return None;
-            }
-            Some(Edit { path: get("path"), old: String::new(), new: content })
+        agents::patch::APPLY_PATCH_NAME => {
+            use agents::patch::Op;
+            let ops = agents::patch::input_arg(args).map(agents::patch::parse);
+            let edit = |op| match op {
+                Op::Add { path, content } => Edit { path, lines: marked('+', &content) },
+                Op::Delete { path } => {
+                    Edit { path: format!("{path} (deleted)"), lines: Vec::new() }
+                }
+                Op::Update { path, move_to, hunks } => {
+                    let mut lines = Vec::new();
+                    for (i, h) in hunks.iter().enumerate() {
+                        if i > 0 || h.anchor.is_some() {
+                            lines.push(('@', h.anchor.clone().unwrap_or_default()));
+                        }
+                        lines.extend(h.rows().into_iter().map(|(m, l)| (m, l.to_string())));
+                    }
+                    let path = match move_to {
+                        Some(to) => format!("{path} → {to}"),
+                        None => path,
+                    };
+                    Edit { path, lines }
+                }
+            };
+            ops.and_then(Result::ok).unwrap_or_default().into_iter().map(edit).collect()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
-/// `+A -R` for the collapsed row.
-fn diff_stat(chip: &ToolChip) -> Option<String> {
-    let edit = parse_edit(chip, &args_of(chip))?;
-    let added = line_count(&edit.new);
-    let removed = line_count(&edit.old);
-    Some(format!("+{added} -{removed}"))
+/// Whether a call's body is its diff. A patch that failed changed nothing,
+/// and its message names each file and line at fault, so that is shown.
+fn shows_diff(chip: &ToolChip) -> bool {
+    match chip.name.as_str() {
+        "edit-file" | "write-file" => true,
+        agents::patch::APPLY_PATCH_NAME => chip.ok || !chip.finished,
+        _ => false,
+    }
 }
 
-fn line_count(text: &str) -> usize {
-    if text.is_empty() { 0 } else { text.lines().count() }
+/// Lines added and removed, for the row.
+fn diff_stat(chip: &ToolChip) -> Option<(usize, usize)> {
+    if !shows_diff(chip) {
+        return None;
+    }
+    let edits = edits_of(chip, &args_of(chip));
+    let count = |mark| edits.iter().flat_map(|e| &e.lines).filter(|(m, _)| *m == mark).count();
+    let stat = (count('+'), count('-'));
+    (stat != (0, 0)).then_some(stat)
 }
 
-/// Removed lines over added lines, tinted, capped at 224 px.
-fn diff_block(ui: &mut egui::Ui, chip: &ToolChip, edit: &Edit) {
+/// One file's change, tinted by line, capped at 224 px.
+fn diff_block(ui: &mut egui::Ui, id: (u64, usize), edit: &Edit) {
     let t = kit::theme(ui);
     egui::Frame::none()
         .fill(kit::col(t.alias.code_block))
@@ -905,33 +948,27 @@ fn diff_block(ui: &mut egui::Ui, chip: &ToolChip, edit: &Edit) {
             ui.set_width(ui.available_width());
             if !edit.path.is_empty() {
                 kit::label(ui, kit::mono(&edit.path, 11.0, kit::col(t.alias.label[2])));
-                ui.add_space(4.0);
             }
+            // A deleted file, or one that was only moved.
+            if edit.lines.is_empty() {
+                return;
+            }
+            ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .id_source(ui.id().with(("diff", chip.id)))
+                .id_source(ui.id().with(("diff", id)))
                 .max_height(224.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for line in edit.old.lines() {
-                        ui.add(
-                            egui::Label::new(kit::mono(
-                                format!("- {line}"),
-                                t.code_px as f32,
-                                kit::col(t.alias.error),
-                            ))
-                            .wrap(),
-                        );
-                    }
-                    for line in edit.new.lines() {
-                        ui.add(
-                            egui::Label::new(kit::mono(
-                                format!("+ {line}"),
-                                t.code_px as f32,
-                                kit::col(t.alias.success),
-                            ))
-                            .wrap(),
-                        );
+                    for (mark, line) in &edit.lines {
+                        let (text, ink) = match mark {
+                            '-' => (format!("- {line}"), t.alias.error),
+                            '+' => (format!("+ {line}"), t.alias.success),
+                            '@' => (format!("@@ {line}"), t.alias.label[3]),
+                            _ => (format!("  {line}"), t.alias.label[2]),
+                        };
+                        let text = kit::mono(text, t.code_px as f32, kit::col(ink));
+                        ui.add(egui::Label::new(text).wrap());
                     }
                 });
         });
@@ -1200,6 +1237,31 @@ mod tests {
         chip.args_json = r#"{"input":"nonsense"}"#.into();
         chip.args_preview = "apply-patch 'nonsense'".into();
         assert_eq!(summary_of(&chip, ToolState::Ok), "nonsense");
+    }
+
+    #[test]
+    fn edits_and_patches_count_and_list_their_lines() {
+        let edit = done("edit-file", r#"{"path":"a.rs","old":"x\ny","new":"z"}"#, "");
+        assert_eq!(diff_stat(&edit), Some((1, 2)));
+        let write = done("write-file", r#"{"path":"a.rs","content":"1\n2\n"}"#, "");
+        assert_eq!(diff_stat(&write), Some((2, 0)));
+
+        let patch = "*** Begin Patch\n*** Update File: a.rs\n@@ fn a\n one\n-x\n+y\n@@\n+z\n\
+                     *** Add File: b.rs\n+b\n*** Delete File: c.rs\n*** End Patch";
+        let mut chip = done("apply-patch", &serde_json::json!({"input": patch}).to_string(), "");
+        assert_eq!(diff_stat(&chip), Some((3, 1)));
+        let edits = edits_of(&chip, &args_of(&chip));
+        let marks = |e: &Edit| e.lines.iter().map(|(m, l)| format!("{m}{l}")).collect::<Vec<_>>();
+        assert_eq!(marks(&edits[0]), ["@fn a", " one", "-x", "+y", "@", "+z"]);
+        assert_eq!(marks(&edits[1]), ["+b"]);
+        assert!(edits[2].lines.is_empty());
+        // Refused as a whole: nothing changed, and the message is the body.
+        chip.ok = false;
+        assert!(!shows_diff(&chip) && diff_stat(&chip).is_none());
+        // Only deletes: the call does not say how many lines went.
+        let gone = "*** Begin Patch\n*** Delete File: c.rs\n*** End Patch";
+        let gone = done("apply-patch", &serde_json::json!({"input": gone}).to_string(), "");
+        assert_eq!(diff_stat(&gone), None);
     }
 
     #[test]

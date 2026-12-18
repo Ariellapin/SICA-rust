@@ -133,8 +133,32 @@ pub struct Hunk {
     pub anchor: Option<String>,
     pub old:    Vec<String>,
     pub new:    Vec<String>,
+    /// Where each context line sits in `old` and in `new`.
+    pub context: Vec<(usize, usize)>,
     /// `*** End of File`: the hunk sits at the end of the file.
     pub at_end: bool,
+}
+
+impl Hunk {
+    /// The hunk as a diff reads: `' '`, `'-'` or `'+'` with each line, the
+    /// removed ones of a change before the added ones.
+    pub fn rows(&self) -> Vec<(char, &str)> {
+        let (mut i, mut j) = (0, 0);
+        let mut out = Vec::with_capacity(self.old.len() + self.new.len());
+        let ends = (self.old.len(), self.new.len());
+        // `parse` drops blank context from the end, so the last entries may
+        // point past it.
+        let context = self.context.iter().copied().filter(|&(a, b)| a < ends.0 && b < ends.1);
+        for (a, b) in context.chain([ends]) {
+            out.extend(self.old[i..a].iter().map(|l| ('-', l.as_str())));
+            out.extend(self.new[j..b].iter().map(|l| ('+', l.as_str())));
+            if let Some(line) = self.old.get(a) {
+                out.push((' ', line.as_str()));
+            }
+            (i, j) = (a + 1, b + 1);
+        }
+        out
+    }
 }
 
 fn header<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
@@ -231,6 +255,7 @@ pub fn parse(input: &str) -> Result<Vec<Op>, String> {
                     let h = hunks.last_mut().expect("a hunk");
                     match l.chars().next() {
                         Some(' ') => {
+                            h.context.push((h.old.len(), h.new.len()));
                             h.old.push(l[1..].to_string());
                             h.new.push(l[1..].to_string());
                         }
@@ -238,6 +263,7 @@ pub fn parse(input: &str) -> Result<Vec<Op>, String> {
                         Some('+') => h.new.push(l[1..].to_string()),
                         // An empty line inside a hunk is an empty context line.
                         None => {
+                            h.context.push((h.old.len(), h.new.len()));
                             h.old.push(String::new());
                             h.new.push(String::new());
                         }
@@ -701,6 +727,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hunk_reads_back_as_the_diff_it_was() {
+        let patch = "*** Begin Patch\n*** Update File: a\n@@\n one\n-two\n+2\n+2b\n three\n\n-four\n five\n\n\
+                     *** Delete File: b\n*** End Patch";
+        let ops = parse(patch).unwrap();
+        let Op::Update { hunks, .. } = &ops[0] else { panic!("an update") };
+        assert_eq!(
+            hunks[0].rows(),
+            [
+                (' ', "one"),
+                ('-', "two"),
+                ('+', "2"),
+                ('+', "2b"),
+                (' ', "three"),
+                (' ', ""),
+                ('-', "four"),
+                (' ', "five"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_patch_reads_through_crlf_indentation_and_a_heredoc() {
         let input = "apply_patch <<'EOF'\r\n  *** Begin Patch\r\n  *** Add File: a.txt\r\n+one\r\n+two\r\n\r\n  *** Update File: b.txt\r\n  *** Move to: c.txt\r\n@@ fn x\r\n ctx\r\n-old\r\n+new\r\n*** End of File\r\n*** Delete File: d.txt\r\n  *** End Patch\r\nEOF\r\n";
         let ops = parse(input).unwrap();
@@ -715,6 +762,7 @@ mod tests {
                         anchor: Some("fn x".into()),
                         old: lines(&["ctx", "old"]),
                         new: lines(&["ctx", "new"]),
+                        context: vec![(0, 0)],
                         at_end: true,
                     }],
                 },
@@ -780,7 +828,7 @@ mod tests {
     #[test]
     fn hunks_apply_in_order_and_an_anchor_picks_the_right_one() {
         let file = "fn a() {\n    x();\n}\nfn b() {\n    x();\n}\n";
-        let h = Hunk { anchor: Some("fn b() {".into()), old: lines(&["    x();"]), new: lines(&["    y();"]), at_end: false };
+        let h = Hunk { anchor: Some("fn b() {".into()), old: lines(&["    x();"]), new: lines(&["    y();"]), ..Hunk::default() };
         assert_eq!(apply_hunks(file, &[h]).unwrap(), "fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n");
         let first = Hunk { old: lines(&["    x();"]), new: lines(&["    1();"]), ..Hunk::default() };
         let second = first.clone();

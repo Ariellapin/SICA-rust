@@ -74,8 +74,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         ui,
         "Work details",
         "Compact folds the steps of every turn behind a header, Standard once the turn \
-         is done, Detailed shows each step, Verbose also opens them. Replies and failed \
-         turns always stay visible.",
+         is done, Detailed shows each step, Verbose also opens them, except edits. Replies \
+         and failed turns always stay visible.",
         |ui| {
             let sel = WorkDetails::ALL.iter().position(|m| *m == app.work_details).unwrap_or(2);
             if let Some(i) = segmented(ui, &WorkDetails::LABELS, sel) {

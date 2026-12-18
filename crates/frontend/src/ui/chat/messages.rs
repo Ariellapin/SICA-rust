@@ -175,7 +175,7 @@ fn draw_turn(
                 &kit::one_line(&summary, 200),
                 reasoning_open,
                 !finished,
-                None,
+                &[],
             );
             if out.clicked {
                 app.chat.turns[i].reasoning_open = Some(!reasoning_open);
@@ -788,7 +788,7 @@ fn retry_chain(app: &mut App, ui: &mut egui::Ui, i: usize, finished: bool, t: &T
             &summary,
             open,
             pending,
-            None,
+            &[],
         );
         if out.clicked {
             ui.ctx().data_mut(|d| d.insert_temp(id, !open));
@@ -1262,7 +1262,7 @@ fn draw_marker(app: &mut App, ui: &mut egui::Ui, i: usize, n: &Notice) {
         &kit::one_line(&n.label, 160),
         n.open,
         false,
-        None,
+        &[],
     );
     if out.clicked {
         if let Some(notice) = app.chat.turns[i].notice.as_mut() {

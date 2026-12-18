@@ -2457,6 +2457,32 @@ mod tests {
         assert!(h.find("a.rs").is_some());
     }
 
+    /// An edit shows its count, and its lines only once clicked, even in the
+    /// mode that opens every other row.
+    #[test]
+    fn an_edit_opens_only_on_a_click() {
+        use crate::app::{ToolChip, Turn};
+        let mut h = Harness::new(&["alpha"]);
+        h.app.work_details = crate::ui::chat::WorkDetails::Verbose;
+        let mut turn = Turn::new(1, 1);
+        turn.user = "go".into();
+        turn.assistant = "All done.".into();
+        turn.finished = true;
+        turn.tool_chips.push(ToolChip {
+            finished: true,
+            args_preview: "edit-file 'a.rs'".into(),
+            args_json: r#"{"path":"a.rs","old":"was","new":"is\nnow"}"#.into(),
+            ..ToolChip::named("edit-file")
+        });
+        h.app.chat.turns = vec![turn];
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.find("+2").is_some() && h.find("-1").is_some(), "the count");
+        assert!(h.find("+ now").is_none(), "the diff opened by itself");
+        h.click_text("+2");
+        assert!(h.find("+ now").is_some(), "a click on the count opens it");
+    }
+
     /// Port plan Wave 5: the buttons of Settings › Scheduled tasks name the
     /// task and the revision they were drawn from, and Delete asks first.
     #[test]

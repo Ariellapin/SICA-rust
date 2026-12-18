@@ -218,6 +218,10 @@ pub struct Aliases {
     pub warn_label: Rgb,
     pub warn_tertiary: Rgb,
     pub error: Rgb,
+    /// The two halves of an edit's `+A -R`: sky blue and light red. Not the
+    /// success/error pair, which on a row would read as a verdict.
+    pub lines_added: Rgb,
+    pub lines_removed: Rgb,
 
     // Chrome.
     pub tooltip_bg: Rgb,
@@ -280,6 +284,8 @@ impl Aliases {
             warn_label: s.amber[1],
             warn_tertiary: s.amber[2],
             error: s.red[0],
+            lines_added: Rgb::new(0x02, 0x84, 0xC7),
+            lines_removed: Rgb::new(0xEB, 0x6A, 0x6A),
 
             tooltip_bg: s.bluish[bluish::S850],
             toast_bg: s.bluish[bluish::S800],
@@ -341,6 +347,8 @@ impl Aliases {
             warn_label: s.amber[1],
             warn_tertiary: s.amber[3],
             error: s.red[1],
+            lines_added: Rgb::new(0x7D, 0xD3, 0xFC),
+            lines_removed: Rgb::new(0xFC, 0xA5, 0xA5),
 
             tooltip_bg: s.bluish[bluish::S750],
             toast_bg: s.bluish[bluish::S750],

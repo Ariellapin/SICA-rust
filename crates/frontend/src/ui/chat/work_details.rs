@@ -6,7 +6,7 @@
 //! | Compact | a header naming the latest step | the header |
 //! | Standard | every row | the header |
 //! | Detailed | every row | every row |
-//! | Verbose | every row | every row, bodies open |
+//! | Verbose | every row | every row, bodies open except diffs |
 //!
 //! The header counts what the calls did ("2 reads, 1 command") and opens the
 //! rows on a click. A reply is never folded, and a turn that failed starts

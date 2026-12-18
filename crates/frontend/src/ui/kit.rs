@@ -572,8 +572,9 @@ pub struct RowOutput {
 /// `[16px leading] 6 [title 13] 8 [2×2 dot] 8 [summary, ellipsized] [suffix]`,
 /// h = `ROW_H + δ`. The leading box crossfades to a chevron on hover, which
 /// is how dsh tells you a row opens without spending a column on a caret.
-/// `running` paints the 2.6 s sweep glare over the row. A suffix in the
-/// error colour is a verdict ("exit 1") and sits in a capsule.
+/// `running` paints the 2.6 s sweep glare over the row. The suffix is drawn
+/// part by part, each in its own colour; one in the error colour is a verdict
+/// ("exit 1") and sits in a capsule.
 pub fn disclosure_row(
     ui: &mut Ui,
     leading: Leading,
@@ -581,7 +582,7 @@ pub fn disclosure_row(
     summary: &str,
     open: bool,
     running: bool,
-    suffix: Option<(&str, Color32)>,
+    suffix: &[(&str, Color32)],
 ) -> RowOutput {
     let t = theme(ui);
     let a = &t.alias;
@@ -633,9 +634,8 @@ pub fn disclosure_row(
 
     // Suffix reserve (diff stat, count).
     let mut right = rect.max.x;
-    if let Some((text, color)) = suffix {
-        let f = mono_font(11.0);
-        let g = painter.layout_no_wrap(text.to_owned(), f, color);
+    for &(text, color) in suffix.iter().rev() {
+        let g = painter.layout_no_wrap(text.to_owned(), mono_font(11.0), color);
         if color == col(a.error) {
             right -= 6.0;
             let pill = Rect::from_center_size(
