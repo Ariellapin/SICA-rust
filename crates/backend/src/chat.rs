@@ -4224,9 +4224,9 @@ available: {}  (`/agent off` clears)", names.join(", "))
                             append_event(&sessions_map, session_id, EventKind::ContextInjected {
                                 surface: SurfaceOp::Append,
                                 source:  ContextSource::ToolNotice,
-                                content: agents::runner::syntax_correction_in(
+                                content: agents::runner::syntax_correction(
                                     &reason,
-                                    hub.llm_opts.lock().await.tool_dialect,
+                                    tool_dialect,
                                     skills.by_name.contains_key(agents::dialect::SET_DIALECT_NAME),
                                 ),
                             })

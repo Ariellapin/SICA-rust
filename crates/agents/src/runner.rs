@@ -50,16 +50,14 @@ pub const STRUCTURED_OUTPUT_NAME: &str = "structured-output";
 /// offered because a one-line argument is the hard way to pass a script
 /// full of quotes. The last part forbids the fallback the model would
 /// otherwise take: writing up the output it *expected* the tool to produce.
-pub fn syntax_correction(reason: &str) -> String {
-    syntax_correction_in(reason, protocol::ToolDialect::Line, false)
-}
-
-/// [`syntax_correction`] for a connection with its own call syntax
-/// (`crate::dialect`): the form shown is the one the prompt teaches, so the
-/// correction never contradicts it. With `can_switch` the notice also says
+///
+/// The form shown is the one the connection's dialect teaches
+/// (`crate::dialect`), so the correction never contradicts the prompt; for
+/// `Line` without `can_switch` the text is byte for byte what it was before
+/// dialects existed. With `can_switch` the notice also says
 /// the model may change the format itself — the main loop passes `true`;
 /// a child run has no `set-dialect` and passes `false`.
-pub fn syntax_correction_in(
+pub fn syntax_correction(
     reason: &str,
     dialect: protocol::ToolDialect,
     can_switch: bool,
@@ -423,7 +421,7 @@ pub async fn run_conversation(
                     nudged = true;
                     // In the form the child's prompt taught it. No switch
                     // is offered: a child has no `set-dialect`.
-                    push_note(sub, transcript, syntax_correction_in(&reason, sub.dialect, false)).await;
+                    push_note(sub, transcript, syntax_correction(&reason, sub.dialect, false)).await;
                     continue;
                 }
             }
@@ -847,7 +845,7 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        let text = syntax_correction(&reason);
+        let text = syntax_correction(&reason, protocol::ToolDialect::Line, false);
         assert!(text.starts_with("That was not a valid tool call, so NOTHING ran"), "{text}");
         assert!(text.contains(&format!("The parser found {reason}.")), "{text}");
         assert!(text.contains("```tool_call\n"), "the fence form is offered: {text}");
@@ -874,18 +872,22 @@ mod tests {
              your report — but do NOT describe file contents, command output, or \
              whether a path exists unless a tool result above actually shows it; \
              say plainly that you could not verify it instead.";
-        assert_eq!(syntax_correction("R"), expected);
-        assert!(!syntax_correction("R").contains("set-dialect"));
+        let plain = syntax_correction("R", protocol::ToolDialect::Line, false);
+        assert_eq!(plain, expected);
+        assert!(!plain.contains("set-dialect"));
     }
 
     #[test]
     fn a_dialects_correction_shows_its_own_form_and_the_main_loop_offers_the_switch() {
-        let hermes = syntax_correction_in("R", protocol::ToolDialect::Hermes, true);
+        let hermes = syntax_correction("R", protocol::ToolDialect::Hermes, true);
         assert!(hermes.contains("<tool_call>\n"), "{hermes}");
         assert!(!hermes.contains("\"skill\":"), "the fence form is not offered: {hermes}");
         assert!(hermes.contains("set-dialect '<name>'"), "{hermes}");
-        let line = syntax_correction_in("R", protocol::ToolDialect::Line, true);
-        assert!(line.starts_with(&syntax_correction("R")), "{line}");
+        let line = syntax_correction("R", protocol::ToolDialect::Line, true);
+        assert!(
+            line.starts_with(&syntax_correction("R", protocol::ToolDialect::Line, false)),
+            "{line}"
+        );
         assert!(line.contains("`hermes`") && line.contains("`xml`"), "{line}");
     }
 

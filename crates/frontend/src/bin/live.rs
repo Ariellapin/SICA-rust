@@ -127,20 +127,28 @@ where
     Ok(Frame::decode(&bytes)?)
 }
 
-/// Whether the newest turn in the session log has ended, and how many rows
-/// the log has. Rows written after a `turn_end` that open no turn — the
-/// titler, the memory keeper — do not reopen it.
-fn log_tail(path: &Path) -> (String, usize) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let rows: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let last = rows
-        .iter()
+/// The rows of the session log, one JSON value each.
+fn read_rows(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn row_type(row: &serde_json::Value) -> &str {
+    row.get("type").and_then(|t| t.as_str()).unwrap_or("")
+}
+
+/// Whether the newest turn in the log has ended. Rows written after a
+/// `turn_end` that open no turn — the titler, the memory keeper — do not
+/// reopen it.
+fn turn_ended(rows: &[serde_json::Value]) -> bool {
+    rows.iter()
         .rev()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter_map(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
-        .find(|t| t == "turn_end" || t == "turn_start")
-        .unwrap_or_default();
-    (last, rows.len())
+        .map(row_type)
+        .find(|t| matches!(*t, "turn_end" | "turn_start"))
+        == Some("turn_end")
 }
 
 fn clip(s: &str, max: usize, full: bool) -> String {
@@ -156,14 +164,12 @@ fn indent(s: &str) -> String {
     s.lines().map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n")
 }
 
-/// Print the rows of the log from `from` on, one readable block each.
-fn print_rows(path: &Path, from: usize, full: bool) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    for line in text.lines().filter(|l| !l.trim().is_empty()).skip(from) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+/// Print session-log rows, one readable block each.
+fn print_rows(rows: &[serde_json::Value], full: bool) {
+    for v in rows {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
-        match s("type").as_str() {
+        match row_type(v) {
             "user_message" => println!("[{seq}] USER\n{}", indent(&clip(&s("content"), 400, full))),
             "assistant_message" => {
                 println!("[{seq}] ASSISTANT\n{}", indent(&clip(&s("content"), 900, full)))
@@ -194,7 +200,7 @@ fn print_rows(path: &Path, from: usize, full: bool) {
                 let format = sys
                     .lines()
                     .find(|l| l.starts_with("## Tool-call format"))
-                    .unwrap_or("(no dialect section: line)");
+                    .unwrap_or("(no dialect section: native tools)");
                 println!("[{seq}] REQUEST prompt {} chars, {format}", sys.len());
             }
             "llm_retry" => println!("[{seq}] RETRY {}", clip(&s("reason"), 200, full)),
@@ -360,19 +366,15 @@ async fn main() -> Result<()> {
                 Ok(Err(e)) => bail!("live: {e}"),
                 Err(_) => {}
             }
-            let (last, rows) = log_tail(&log);
-            if rows > printed {
-                print_rows(&log, printed, args.full);
-                printed = rows;
+            let rows = read_rows(&log);
+            if rows.len() > printed {
+                print_rows(&rows[printed..], args.full);
+                printed = rows.len();
             }
-            if last == "turn_end" {
-                match ended_at {
-                    Some(at) if at.elapsed() >= SETTLE => break,
-                    Some(_) => {}
-                    None => ended_at = Some(tokio::time::Instant::now()),
-                }
-            } else {
+            if !turn_ended(&rows) {
                 ended_at = None;
+            } else if ended_at.get_or_insert_with(tokio::time::Instant::now).elapsed() >= SETTLE {
+                break;
             }
         }
     }

@@ -18,11 +18,12 @@
 //!   catalogue entry would cost every request of every session its tokens
 //!   for a switch most sessions never touch. The model is told about it
 //!   where it matters, in the correction it gets after a call that could
-//!   not be read ([`crate::runner::syntax_correction_in`]) and in the
+//!   not be read ([`crate::runner::syntax_correction`]) and in the
 //!   dialect section of the prompt.
 //!
-//! `Line` contributes no prompt section at all, so a default connection's
-//! system prompt is byte-for-byte what it was before dialects existed.
+//! `Line` contributes only a two-sentence pointer to that tool; its child
+//! charters and corrections are byte-for-byte what they were before
+//! dialects existed.
 
 use async_trait::async_trait;
 use protocol::ToolDialect;
@@ -168,17 +169,17 @@ pub fn child_form(dialect: ToolDialect) -> String {
 /// gets two sentences that only say the switch exists: live, 2026-12-18, a
 /// model asked to change its format on `line` searched the skills folder for
 /// `set-dialect`, found nothing, and concluded there was no such tool.
-pub fn prompt_section(dialect: ToolDialect) -> Option<String> {
+pub fn prompt_section(dialect: ToolDialect) -> String {
     if dialect == ToolDialect::Line {
-        return Some(format!(
+        return format!(
             "## Tool-call format: line\n\n\
              The invocation form above is one of four this harness reads. \
              `{SET_DIALECT_NAME} '<name>'` switches to another and is not in the \
              catalogue: `json`, `hermes` or `xml`."
-        ));
+        );
     }
     let names = naming_rule(dialect);
-    Some(format!(
+    format!(
         "## Tool-call format: {label}\n\n\
          This overrides the invocation form described above. Write every tool call \
          in exactly this form, alone in the message:\n\n{form}\n\n\
@@ -190,7 +191,7 @@ pub fn prompt_section(dialect: ToolDialect) -> Option<String> {
         form = call_form(dialect),
         example = example(dialect),
         choices = choices(),
-    ))
+    )
 }
 
 /// What `set-dialect` answers after a switch: the new form, spelled out,
@@ -206,7 +207,7 @@ pub fn switched_message(dialect: ToolDialect) -> String {
 }
 
 /// What `set-dialect` answers to a name it does not know.
-pub fn unknown_message(given: &str) -> String {
+fn unknown_message(given: &str) -> String {
     let given = given.trim();
     let what = if given.is_empty() {
         "missing `dialect` arg".to_string()
@@ -351,12 +352,12 @@ mod tests {
     fn every_dialects_section_names_the_switch() {
         // The default's section is a pointer, not a lesson: it must stay
         // short, because every request on every default connection pays it.
-        let line = prompt_section(ToolDialect::Line).unwrap();
+        let line = prompt_section(ToolDialect::Line);
         assert!(line.contains(SET_DIALECT_NAME));
         assert!(line.len() < 220, "{} bytes: {line}", line.len());
         assert!(!line.contains("{{"), "{line}");
         for dialect in [ToolDialect::Json, ToolDialect::Hermes, ToolDialect::Xml] {
-            let section = prompt_section(dialect).unwrap();
+            let section = prompt_section(dialect);
             assert!(section.contains(dialect.label()));
             assert!(section.contains(example(dialect)));
             assert!(section.contains(SET_DIALECT_NAME));

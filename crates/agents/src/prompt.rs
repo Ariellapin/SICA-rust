@@ -315,10 +315,9 @@ pub fn for_main_agent(
 }
 
 /// [`for_main_agent`] for a connection with its own call syntax. Under the
-/// text protocol a dialect other than `Line` adds a `DIALECT` section that
-/// overrides the invocation form in `memory.md`; `Line` and the native
-/// modes add nothing, so their prompts are the bytes `for_main_agent`
-/// always produced.
+/// text protocol every dialect adds a `DIALECT` section: one other than
+/// `Line` overrides the invocation form in `memory.md`, and `Line` only
+/// points at `set-dialect`. The native modes add nothing.
 pub fn for_main_agent_in(
     memory: &str,
     registry: &SkillRegistry,
@@ -332,7 +331,8 @@ pub fn for_main_agent_in(
 
     if mode.native() {
         a.section(Section::new("identity", order::IDENTITY, NATIVE_IDENTITY));
-    } else if let Some(section) = crate::dialect::prompt_section(dialect) {
+    } else {
+        let section = crate::dialect::prompt_section(dialect);
         a.section(Section::new("dialect", order::DIALECT, section));
     }
     if let Some(persona) = persona.filter(|p| !p.trim().is_empty()) {
