@@ -766,12 +766,20 @@ pub fn last_drafted_call(reasoning: &str, is_known: impl Fn(&str) -> bool) -> Op
 /// conservative: the explicit ```tool_call fence, and the OpenAI-ish
 /// `"skill": … "args": …` JSON pair.
 pub fn looks_like_attempt(text: &str) -> bool {
-    if text.contains("```tool_call") || has_xml_wrapper(text) {
+    if opens_tool_call_fence(text) || has_xml_wrapper(text) {
         return true;
     }
     let has_skill_key = text.contains("\"skill\"") || text.contains("'skill'");
     let has_args_key  = text.contains("\"args\"")  || text.contains("'args'");
     has_skill_key && has_args_key
+}
+
+/// True when some line of `text` opens a ```tool_call fence. A fence opens a
+/// line; the same word inside a sentence ("the fenced ```tool_call``` form")
+/// is the model talking about the format, and correcting that turns a
+/// finished answer into a retry.
+fn opens_tool_call_fence(text: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with("```tool_call"))
 }
 
 /// Explain, in one human-readable clause, why a reply that produced no
@@ -787,7 +795,7 @@ pub fn rejected_attempt(text: &str, is_known: impl Fn(&str) -> bool) -> Option<S
     let wrapped = has_xml_wrapper(text);
     let text = unwrap_xml_call(text);
     let text = text.as_ref();
-    if text.contains("```tool_call") {
+    if opens_tool_call_fence(text) {
         // The reason reaches the model in the syntax correction, so it names
         // the defect precisely enough to fix rather than restating the
         // contract the model already tried to follow.
@@ -1849,6 +1857,19 @@ mod tests {
     fn rejected_fence_without_a_closing_line_says_so() {
         let why = rejected_attempt("```tool_call\n{\"skill\": \"glob\", \"args\": {}}", |_| true).unwrap();
         assert!(why.contains("no closing ```"), "{why}");
+    }
+
+    /// Live, 2026-12-18: after a `set-dialect` the model's final answer said
+    /// "the fenced ```tool_call``` JSON form" and was sent a syntax
+    /// correction for an unclosed fence. Naming the fence is not opening one.
+    #[test]
+    fn a_fence_named_inside_a_sentence_is_prose() {
+        let s = "Done: the format is now the fenced ```tool_call``` JSON form.\nThe code word is PELICAN.";
+        assert!(!looks_like_attempt(s));
+        assert_eq!(rejected_attempt(s, |_| true), None);
+        // A fence that opens a line is still an attempt, indented or not.
+        assert!(looks_like_attempt("  ```tool_call\n{}"));
+        assert!(rejected_attempt("Reading it.\n```tool_call\n{\"skill\": \"glob\"", |_| true).is_some());
     }
 
     #[test]

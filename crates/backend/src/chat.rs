@@ -6716,7 +6716,7 @@ mod tests {
         };
         let line = build(protocol::ToolDialect::Line);
         let xml = build(protocol::ToolDialect::Xml);
-        assert!(!line.system_body.contains("## Tool-call format"));
+        assert!(line.system_body.contains("## Tool-call format: line"), "{}", line.system_body);
         assert!(xml.system_body.contains("## Tool-call format: xml"), "{}", xml.system_body);
         assert_ne!(line.envelope, xml.envelope, "a switch re-anchors the meter");
 

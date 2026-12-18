@@ -29,7 +29,9 @@ the parser accepts.
 - A dialect other than `Line` adds one system-prompt section
   (`prompt::order::DIALECT`, right after `memory.md`) that says it overrides
   the brief's invocation form and shows the template and a worked example
-  (`agents::dialect`). `Line` adds nothing.
+  (`agents::dialect`). `Line` gets two sentences in the same place that
+  only say `set-dialect` exists (about 47 tokens; see the 2026-12-18
+  addendum).
 - The model can switch for itself: `set-dialect '<name>'`. The harness
   applies it to the live options, so the very next request teaches the new
   form, and emits `Event::ToolDialectChanged`; the frontend writes it into
@@ -37,13 +39,16 @@ the parser accepts.
 - `set-dialect` is **unlisted** — a new `Skill::listed()` that keeps a skill
   out of the catalogue and the `tools` array while `resolve` still accepts
   it. The model is told about it in the syntax correction the main loop
-  sends after an unreadable call, and in the dialect section.
+  sends after an unreadable call, and in the dialect section (every
+  dialect's, `line` included).
 
 ## Consequences
 
-- A default connection's prompt, envelope options and child-run correction
-  keep their exact bytes (tests pin all three), so no recording was
-  re-priced. The one recording that moved is `syntax-correction-renewed`:
+- A default connection's envelope options, child charters and child-run
+  correction keep their exact bytes (tests pin them). Its prompt did too
+  until 2026-12-18, when the `line` pointer went in and every recording was
+  re-blessed. Before that the one recording that moved was
+  `syntax-correction-renewed`:
   the main loop's correction gained the sentence that offers the switch
   (+85 tokens on each correction, nothing on any other request).
 - A non-default dialect costs about 260 prompt tokens per request.
@@ -87,3 +92,33 @@ the parser accepts.
 - **Model presets that pick the dialect** (`llm::preset`). Left out until
   `model-eval` runs say which dialect each family actually does better
   with; the field is there for a preset to set.
+
+## Addendum, 2026-12-18: the first live run
+
+Run against a local llama.cpp server (a Qwen GGUF) with the new
+`--bin live` driver, which starts the real backend in a scratch tree and
+prints what the model did.
+
+- All four dialects carried a read-then-write task, and a `subagent` child
+  under `xml` wrote its call in xml (seen on the wire through a logging
+  pass-through; the session log does not hold child replies).
+- **The model could not find `set-dialect` on `line`.** Asked to switch its
+  format, it globbed the skills folder, found no such doc and reported that
+  the tool does not exist. Told the name, it switched at once. An unlisted
+  tool the default prompt never mentions is one the model only meets after
+  a failed call, which is not "the model can change it for itself". So
+  `prompt_section(Line)` now returns a two-sentence pointer. Cost: 47 tokens
+  on every text-mode request, and a re-bless of all 13 recordings (only
+  `request_envelope.system`/`fingerprint`, `token_usage.used`, the runtime
+  clock and a retry's jitter moved). The catalogue alternative above stays
+  rejected: the pointer is shorter than an entry and keeps the tool out of
+  the native `tools` array.
+- **A fence named in a sentence was read as a broken call.** A final answer
+  saying "the fenced ```tool_call``` JSON form" drew a syntax correction.
+  `parse_tool_call::opens_tool_call_fence` now requires the fence to open a
+  line.
+- Left as found: a JSON-bodied call's `args_preview` lists its arguments in
+  key order (`write-file 'PELICAN' 'answer.txt'`) although the call binds
+  them by name and runs correctly; and the model sometimes writes an
+  invented `tool_result` after its call, of which the harness runs only the
+  call.
