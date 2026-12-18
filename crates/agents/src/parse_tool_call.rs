@@ -999,17 +999,11 @@ fn parse_json_body(body: &str) -> Result<ToolCall, String> {
     // Populate `raw_args` from the args object's *values* so the UI's
     // `args_preview` chip still shows something useful even though the
     // dispatcher will route via `args_json` instead.
-    let raw_args = args
-        .as_object()
-        .map(|m| {
-            m.values()
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let args_at = ["\"args\"", "\"arguments\""]
+        .iter()
+        .find_map(|k| body.find(k).map(|i| i + k.len()))
+        .unwrap_or(0);
+    let raw_args = preview_values(&args, &body[args_at..]);
     Ok(ToolCall {
         skill,
         raw_args,
@@ -1017,6 +1011,38 @@ fn parse_json_body(body: &str) -> Result<ToolCall, String> {
         args_json: Some(args),
         named: Vec::new(),
     })
+}
+
+/// The values of a call's arguments object, in the order the model wrote
+/// them, for the one-line preview ([`render`]). `written` is the JSON text
+/// the object was parsed from (or any text that contains it).
+///
+/// The object itself cannot say: `serde_json` keeps keys sorted, so
+/// `{"path": "answer.txt", "content": "PELICAN"}` came out as
+/// `write-file 'PELICAN' 'answer.txt'` — a preview that reads as the
+/// arguments swapped, though the call binds them by name and ran correctly.
+/// A key whose spelling cannot be found in `written` (an escaped one) keeps
+/// its sorted place after the ones that can.
+pub fn preview_values(args: &serde_json::Value, written: &str) -> Vec<String> {
+    let Some(map) = args.as_object() else { return Vec::new() };
+    let at = |key: &str| {
+        let quoted = format!("\"{key}\"");
+        written
+            .match_indices(&quoted)
+            .map(|(i, _)| i)
+            .find(|i| written[i + quoted.len()..].trim_start().starts_with(':'))
+            .unwrap_or(usize::MAX)
+    };
+    let mut pairs: Vec<(usize, &serde_json::Value)> =
+        map.iter().map(|(k, v)| (at(k), v)).collect();
+    pairs.sort_by_key(|(i, _)| *i);
+    pairs
+        .into_iter()
+        .map(|(_, v)| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .collect()
 }
 
 /// Parse tool-call JSON, forgiving the two slips a model makes writing it
@@ -1901,6 +1927,28 @@ mod tests {
     fn rejected_fence_without_a_closing_line_says_so() {
         let why = rejected_attempt("```tool_call\n{\"skill\": \"glob\", \"args\": {}}", |_| true).unwrap();
         assert!(why.contains("no closing ```"), "{why}");
+    }
+
+    /// Live, 2026-12-18: both JSON dialects showed a `write-file` with its
+    /// path and content swapped, because the preview followed key order.
+    #[test]
+    fn a_json_calls_preview_keeps_the_order_the_model_wrote() {
+        let fence = "```tool_call\n{\"skill\": \"write-file\", \"args\": {\"path\": \"answer.txt\", \"content\": \"PELICAN\"}, \"expectation\": \"written\"}\n```";
+        let tc = extract(fence).unwrap();
+        assert_eq!(render(&tc.skill, &tc.raw_args), "write-file 'answer.txt' 'PELICAN'");
+
+        // Hermes spelling, where the top-level `name` must not be taken for
+        // an argument called `name`.
+        let hermes = "<tool_call>\n{\"name\": \"ask\", \"arguments\": {\"question\": \"q\", \"name\": \"n\", \"count\": 2}}\n</tool_call>";
+        let tc = extract(hermes).unwrap();
+        assert_eq!(tc.raw_args, vec!["q", "n", "2"]);
+
+        // A value that quotes another key is not that key.
+        let args = serde_json::json!({"b": "says \"a\" here", "a": "x"});
+        assert_eq!(
+            preview_values(&args, r#"{"b": "says \"a\" here", "a": "x"}"#),
+            vec!["says \"a\" here", "x"]
+        );
     }
 
     /// Live, 2026-12-18: after a `set-dialect` the model's final answer said
