@@ -300,6 +300,30 @@ impl Skill for ExitPlanMode {
     }
 }
 
+/// One of each harness control, for the tests that hold them all to a rule.
+/// A new control goes here too.
+#[cfg(test)]
+pub(crate) fn all_controls() -> Vec<std::sync::Arc<dyn Skill>> {
+    use std::sync::Arc;
+    vec![
+        Arc::new(TodoWrite),
+        Arc::new(ExitPlanMode),
+        Arc::new(crate::goal::CreateGoal),
+        Arc::new(crate::goal::GetGoal),
+        Arc::new(crate::goal::UpdateGoal),
+        Arc::new(crate::schedule::ScheduleCreate),
+        Arc::new(crate::schedule::ScheduleList),
+        Arc::new(crate::schedule::ScheduleDelete),
+        Arc::new(crate::tasks::TaskCreate),
+        Arc::new(crate::tasks::TaskList),
+        Arc::new(crate::tasks::TaskEdit),
+        Arc::new(crate::remember::Remember),
+        Arc::new(crate::remember::Recall),
+        Arc::new(crate::remember::Forget),
+        Arc::new(crate::dialect::SetDialect),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,24 +332,7 @@ mod tests {
     /// only fail with it. Scheduled tasks were offered until 2026-12-18.
     #[test]
     fn no_harness_control_is_offered_to_a_child() {
-        let controls: Vec<Box<dyn Skill>> = vec![
-            Box::new(TodoWrite),
-            Box::new(ExitPlanMode),
-            Box::new(crate::goal::CreateGoal),
-            Box::new(crate::goal::GetGoal),
-            Box::new(crate::goal::UpdateGoal),
-            Box::new(crate::schedule::ScheduleCreate),
-            Box::new(crate::schedule::ScheduleList),
-            Box::new(crate::schedule::ScheduleDelete),
-            Box::new(crate::tasks::TaskCreate),
-            Box::new(crate::tasks::TaskList),
-            Box::new(crate::tasks::TaskEdit),
-            Box::new(crate::remember::Remember),
-            Box::new(crate::remember::Recall),
-            Box::new(crate::remember::Forget),
-            Box::new(crate::dialect::SetDialect),
-        ];
-        for skill in &controls {
+        for skill in all_controls() {
             let name = skill.name();
             assert!(is_control_skill(name), "{name} is not known as a control");
             assert!(CHILD_EXCLUDED.contains(&name), "{name} is offered to a child");

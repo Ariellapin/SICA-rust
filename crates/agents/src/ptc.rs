@@ -52,24 +52,6 @@ const RUN_CODE_DESCRIPTION: &str =
      matters. Only what the program prints or returns enters the \
      conversation.";
 
-/// Skills a program can never call, because their bodies do not live in
-/// `Skill::run` at all: the harness controls mutate the session log or end
-/// the turn from inside the dispatcher, and `ask-user` is a turn-level
-/// rendezvous with a human. Under `Ptc` these stay directly callable by the
-/// model instead — see [`direct_callable`]. `run-code` excludes itself: a
-/// program that starts a program buys nothing and nests two blocking
-/// threads to get it.
-pub const PROGRAM_EXCLUDED: &[&str] = &[
-    RUN_CODE_NAME,
-    crate::control::ASK_USER_NAME,
-    crate::control::TODO_WRITE_NAME,
-    crate::control::EXIT_PLAN_MODE_NAME,
-    crate::goal::CREATE_GOAL_NAME,
-    crate::goal::GET_GOAL_NAME,
-    crate::goal::UPDATE_GOAL_NAME,
-    crate::dialect::SET_DIALECT_NAME,
-];
-
 /// Wall-clock budget for one program, enforced by `on_progress`. Shorter
 /// than [`Skill::timeout`] below so the script aborts itself — and reports
 /// what it managed to print — before the pipeline abandons the call.
@@ -90,6 +72,13 @@ const MAX_PROGRAM_OUTPUT: usize = 64 * 1024;
 
 /// Is `name` callable directly by the model under `Ptc`? Everything else is
 /// refused before the policy pipeline and pointed at `run-code`.
+///
+/// These are the skills a program can never call, because their bodies do
+/// not live in `Skill::run` at all: the harness controls mutate the session
+/// log or end the turn from inside the dispatcher, and `ask-user` is a
+/// turn-level rendezvous with a human. `run-code` excludes itself: a program
+/// that starts a program buys nothing and nests two blocking threads to get
+/// it.
 pub fn direct_callable(name: &str) -> bool {
     name == RUN_CODE_NAME
         || name == crate::control::ASK_USER_NAME
@@ -104,21 +93,20 @@ pub fn direct_call_refused(name: &str) -> String {
     )
 }
 
-/// The registry a program sees: everything but [`PROGRAM_EXCLUDED`].
+/// The registry a program sees: everything that is not [`direct_callable`],
+/// so each skill is offered in exactly one of the two places.
 pub fn program_view(registry: &SkillRegistry) -> SkillRegistry {
-    registry.excluding(PROGRAM_EXCLUDED)
+    registry.excluding(&direct_names(registry))
 }
 
 /// The registry the model is offered as native tool schemas under `Ptc`:
 /// `run-code` plus the harness controls a program cannot run.
 pub fn direct_view(registry: &SkillRegistry) -> SkillRegistry {
-    let names: Vec<&str> = registry
-        .by_name
-        .keys()
-        .map(String::as_str)
-        .filter(|n| direct_callable(n))
-        .collect();
-    registry.restricted_to(&names)
+    registry.restricted_to(&direct_names(registry))
+}
+
+fn direct_names(registry: &SkillRegistry) -> Vec<&str> {
+    registry.by_name.keys().map(String::as_str).filter(|n| direct_callable(n)).collect()
 }
 
 /// Skill name → script function name. Rhai identifiers are
@@ -633,6 +621,27 @@ mod tests {
             self.seen.lock().unwrap().push(args.clone());
             SkillOutcome { ok: !self.fails, summary: args.to_string() }
         }
+    }
+
+    /// A control's body runs in the hub, so a program that is offered one
+    /// can only fail with it. The reminder, scheduled-task and memory tools
+    /// were, until 2026-12-19.
+    #[test]
+    fn controls_are_called_directly_and_never_from_a_program() {
+        let mut reg = SkillRegistry::new();
+        reg.register(Arc::new(RunCode::new()));
+        reg.register(Arc::new(Echo::new("read-file", &["path"])));
+        let controls = crate::control::all_controls();
+        for skill in &controls {
+            reg.register(skill.clone());
+        }
+        let (program, direct) = (program_view(&reg), direct_view(&reg));
+        for skill in &controls {
+            let name = skill.name();
+            assert!(!program.by_name.contains_key(name), "{name} is offered to a program");
+            assert!(direct.by_name.contains_key(name), "{name} is offered nowhere");
+        }
+        assert_eq!(program.by_name.keys().collect::<Vec<_>>(), ["read-file"]);
     }
 
     fn run(code: &str, skills: Vec<Arc<dyn Skill>>) -> SkillOutcome {
